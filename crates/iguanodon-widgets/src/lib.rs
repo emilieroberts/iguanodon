@@ -28,7 +28,8 @@ use iguanodon_layout::{
     MIN_TOUCH_TARGET_DP,
 };
 use iguanodon_shaders::{
-    pack_material_and_border, BorderShaderEffect, ShaderMaterialId, SdfPrimitiveInstance,
+    pack_material_and_border, pack_material_border_and_rot, BorderShaderEffect,
+    SdfPrimitiveInstance, ShaderMaterialId,
 };
 use iguanodon_text::{
     draw_text_rgba, draw_text_sized_rgba, measure_text_sized_px, CachedFontSet, MultilineTextLayout,
@@ -78,9 +79,41 @@ pub fn push_gpu_text_glyphs(
     clip: Rect,
     is_headline: bool,
 ) {
+    push_gpu_text_glyphs_rot(out, pos, text, color, clip, is_headline, 0.0);
+}
+
+/// Emits GPU glyph atlas quad instances with optional 3D Y-axis cube perspective rotation (`rot_y_rad`).
+pub fn push_gpu_text_glyphs_rot(
+    out: &mut Vec<SdfPrimitiveInstance>,
+    pos: Point,
+    text: &str,
+    color: Color,
+    clip: Rect,
+    is_headline: bool,
+    rot_y_rad: f32,
+) {
+    push_gpu_text_glyphs_rot_yz(out, pos, text, color, clip, is_headline, rot_y_rad, 0.0);
+}
+
+/// Emits GPU glyph atlas quad instances with optional 3D Y-axis cube OR 2D bottom-center Wheel Z-axis rotation.
+pub fn push_gpu_text_glyphs_rot_yz(
+    out: &mut Vec<SdfPrimitiveInstance>,
+    pos: Point,
+    text: &str,
+    color: Color,
+    clip: Rect,
+    is_headline: bool,
+    rot_y_rad: f32,
+    rot_z_rad: f32,
+) {
     let col = color.to_array();
     let clip_arr = clip.to_array();
-    let mat = ShaderMaterialId::GlyphAtlas as u32 as f32;
+    let mat = pack_material_border_and_rot(
+        ShaderMaterialId::GlyphAtlas,
+        BorderShaderEffect::None,
+        rot_y_rad,
+        rot_z_rad,
+    );
     let mut quads = Vec::with_capacity(text.len());
     CachedFontSet::global().layout_glyph_quads(pos, text, clip, is_headline, &mut quads);
     for q in quads {
@@ -3479,6 +3512,210 @@ pub struct ApplierImagePayload {
     pub rgba_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApplierNodeTransform {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub opacity: f32,
+    pub rot_y_rad: f32,
+    pub rot_z_rad: f32,
+}
+
+impl Default for ApplierNodeTransform {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 1.0,
+            rot_y_rad: 0.0,
+            rot_z_rad: 0.0,
+        }
+    }
+}
+
+/// Shelf-packed dynamic multi-image RGBA8 GPU texture atlas (`1024x1024`, auto-growing to `2048x2048`)
+/// with 64-bit FNV-1a content deduplication so hundreds of Android app icons, folder thumbnails,
+/// and shortcut badges render in a single Vulkan descriptor binding (`u_icon_atlas`, binding 4).
+#[derive(Debug, Clone)]
+pub struct DynamicImageAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels_rgba8: Vec<u8>,
+    pub entries: std::collections::HashMap<u64, [f32; 4]>,
+    cursor_x: u32,
+    cursor_y: u32,
+    shelf_h: u32,
+    pub dirty: bool,
+}
+
+impl Default for DynamicImageAtlas {
+    fn default() -> Self {
+        Self::new(1024, 1024)
+    }
+}
+
+impl DynamicImageAtlas {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = width.max(64);
+        let h = height.max(64);
+        Self {
+            width: w,
+            height: h,
+            pixels_rgba8: vec![0_u8; (w as usize) * (h as usize) * 4],
+            entries: std::collections::HashMap::new(),
+            cursor_x: 2,
+            cursor_y: 2,
+            shelf_h: 0,
+            dirty: false,
+        }
+    }
+
+    pub fn hash_rgba(width: u32, height: u32, rgba: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in &width.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for &b in &height.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        // Sample every byte for small/medium icons (<= 64 KiB) or stride-sample large bitmaps cleanly
+        let step = if rgba.len() <= 65_536 { 1 } else { 4 };
+        let mut i = 0;
+        while i < rgba.len() {
+            h ^= rgba[i] as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            i += step;
+        }
+        h
+    }
+
+    fn grow_to_2048(&mut self) -> bool {
+        if self.width >= 2048 && self.height >= 2048 {
+            return false;
+        }
+        let old_w = self.width;
+        let old_h = self.height;
+        let new_w = 2048_u32;
+        let new_h = 2048_u32;
+        let mut next_pixels = vec![0_u8; (new_w as usize) * (new_h as usize) * 4];
+        for y in 0..old_h {
+            let src_off = (y as usize) * (old_w as usize) * 4;
+            let dst_off = (y as usize) * (new_w as usize) * 4;
+            let row_bytes = (old_w as usize) * 4;
+            next_pixels[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&self.pixels_rgba8[src_off..src_off + row_bytes]);
+        }
+        let sx = (old_w as f32) / (new_w as f32);
+        let sy = (old_h as f32) / (new_h as f32);
+        for uv in self.entries.values_mut() {
+            uv[0] *= sx;
+            uv[1] *= sy;
+            uv[2] *= sx;
+            uv[3] *= sy;
+        }
+        self.width = new_w;
+        self.height = new_h;
+        self.pixels_rgba8 = next_pixels;
+        self.dirty = true;
+        true
+    }
+
+    /// Packs `(src_w, src_h, rgba)` into the atlas (auto-downsampling images > 256px per axis)
+    /// and returns `[u0, v0, u1, v1]` in normalized `[0, 1]` UV space.
+    pub fn ensure_packed(
+        &mut self,
+        hash: u64,
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+    ) -> Option<[f32; 4]> {
+        if let Some(&uv) = self.entries.get(&hash) {
+            return Some(uv);
+        }
+        let needed_src = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+        if src_w == 0 || src_h == 0 || rgba.len() < needed_src {
+            return None;
+        }
+
+        // Cap individual atlas slots at 256x256 so large wallpapers/banners never exhaust icon space
+        let max_slot = 256_u32;
+        let (dst_w, dst_h, cow_pixels): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+            if src_w > max_slot || src_h > max_slot {
+                let scale = (max_slot as f32 / src_w.max(src_h) as f32).clamp(0.01, 1.0);
+                let nw = ((src_w as f32 * scale).round() as u32).clamp(1, max_slot);
+                let nh = ((src_h as f32 * scale).round() as u32).clamp(1, max_slot);
+                let mut down = vec![0_u8; (nw as usize) * (nh as usize) * 4];
+                for y in 0..nh {
+                    let sy = ((y as u64 * src_h as u64) / nh as u64).min((src_h - 1) as u64) as usize;
+                    for x in 0..nw {
+                        let sx = ((x as u64 * src_w as u64) / nw as u64).min((src_w - 1) as u64) as usize;
+                        let s_i = (sy * src_w as usize + sx) * 4;
+                        let d_i = ((y * nw + x) as usize) * 4;
+                        down[d_i..d_i + 4].copy_from_slice(&rgba[s_i..s_i + 4]);
+                    }
+                }
+                (nw, nh, std::borrow::Cow::Owned(down))
+            } else {
+                (src_w, src_h, std::borrow::Cow::Borrowed(&rgba[..needed_src]))
+            };
+
+        let pad = 2_u32;
+        if self.cursor_x + dst_w + pad > self.width {
+            self.cursor_x = pad;
+            self.cursor_y += self.shelf_h + pad;
+            self.shelf_h = 0;
+        }
+        if self.cursor_y + dst_h + pad > self.height {
+            if !self.grow_to_2048() {
+                // Atlas completely full: reset & repack active frame entries cleanly
+                self.entries.clear();
+                self.pixels_rgba8.fill(0);
+                self.cursor_x = pad;
+                self.cursor_y = pad;
+                self.shelf_h = 0;
+            } else if self.cursor_x + dst_w + pad > self.width {
+                self.cursor_x = pad;
+                self.cursor_y += self.shelf_h + pad;
+                self.shelf_h = 0;
+            }
+        }
+        if self.cursor_y + dst_h + pad > self.height {
+            return None;
+        }
+
+        let x0 = self.cursor_x;
+        let y0 = self.cursor_y;
+        let atlas_w = self.width as usize;
+        for row in 0..dst_h as usize {
+            let s_off = row * (dst_w as usize) * 4;
+            let d_off = ((y0 as usize + row) * atlas_w + x0 as usize) * 4;
+            let len = (dst_w as usize) * 4;
+            self.pixels_rgba8[d_off..d_off + len].copy_from_slice(&cow_pixels[s_off..s_off + len]);
+        }
+
+        self.cursor_x += dst_w + pad;
+        self.shelf_h = self.shelf_h.max(dst_h);
+        self.dirty = true;
+
+        let inv_w = 1.0 / (self.width as f32);
+        let inv_h = 1.0 / (self.height as f32);
+        let uv = [
+            (x0 as f32 + 0.35) * inv_w,
+            (y0 as f32 + 0.35) * inv_h,
+            ((x0 + dst_w) as f32 - 0.35) * inv_w,
+            ((y0 + dst_h) as f32 - 0.35) * inv_h,
+        ];
+        self.entries.insert(hash, uv);
+        Some(uv)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApplierNode {
     pub node_id: u64,
@@ -3488,8 +3725,10 @@ pub struct ApplierNode {
     pub layout: ApplierLayoutStyle,
     pub visual: ApplierVisualStyle,
     pub shader: ApplierShaderEffect,
+    pub transform: ApplierNodeTransform,
     pub text: Option<ApplierTextPayload>,
     pub image: Option<ApplierImagePayload>,
+    pub image_hash: Option<u64>,
     pub scroll_axis: u8,
     pub scroll_offset_px: f32,
     pub content_extent_px: f32,
@@ -3500,16 +3739,24 @@ pub struct ApplierNode {
 
 impl ApplierNode {
     pub fn new(node_id: u64, kind: u8) -> Self {
+        let mut layout = ApplierLayoutStyle::default();
+        layout.flex_dir = match kind {
+            1 | 5 => 1,
+            0 | 3 => 2,
+            _ => 0,
+        };
         Self {
             node_id,
             kind,
             parent_id: None,
             children: Vec::new(),
-            layout: ApplierLayoutStyle::default(),
+            layout,
             visual: ApplierVisualStyle::default(),
             shader: ApplierShaderEffect::default(),
+            transform: ApplierNodeTransform::default(),
             text: None,
             image: None,
+            image_hash: None,
             scroll_axis: 0,
             scroll_offset_px: 0.0,
             content_extent_px: 0.0,
@@ -3534,6 +3781,14 @@ pub struct ApplierSceneGraph {
     pub scroll_overshoot_spring: SpringValue,
     /// Tracks clicked nodes that are continuously emitting rising smoke (`node_id -> elapsed_sec`).
     pub smoking_nodes: std::collections::HashMap<u64, f32>,
+    /// Shelf-packed multi-image RGBA8 icon/bitmap texture atlas bound to Vulkan `binding = 4`.
+    pub image_atlas: DynamicImageAtlas,
+    /// When `true`, omits the opaque theme background quad and clears to `Color::TRANSPARENT`
+    /// so Android's system/live wallpaper shines through translucent Vulkan glass & luminosity effects.
+    pub transparent_backdrop: bool,
+    /// Shader clock (seconds) used by CPU-simulated materials such as `GlobalMonarchButterflies`;
+    /// kept in sync with the GPU push-constant `time_sec` by the harness before every frame.
+    pub shader_time_sec: f32,
 }
 
 impl Default for ApplierSceneGraph {
@@ -3557,6 +3812,32 @@ impl ApplierSceneGraph {
             press_smoke_spring: SpringValue::new(0.0, SpringSpec::new(0.85, 180.0)),
             scroll_overshoot_spring: SpringValue::new(0.0, SpringSpec::new(0.42, 420.0)),
             smoking_nodes: std::collections::HashMap::new(),
+            image_atlas: DynamicImageAtlas::default(),
+            transparent_backdrop: false,
+            shader_time_sec: 0.0,
+        }
+    }
+
+    pub fn set_node_image(&mut self, node_id: u64, payload: ApplierImagePayload) {
+        if payload.width > 0 && payload.height > 0 && !payload.rgba_bytes.is_empty() {
+            let hash = DynamicImageAtlas::hash_rgba(
+                payload.width,
+                payload.height,
+                &payload.rgba_bytes,
+            );
+            let _ = self.image_atlas.ensure_packed(
+                hash,
+                payload.width,
+                payload.height,
+                &payload.rgba_bytes,
+            );
+            let node = self.ensure_node(node_id, 8);
+            node.image_hash = Some(hash);
+            node.image = Some(payload);
+        } else {
+            let node = self.ensure_node(node_id, 8);
+            node.image_hash = None;
+            node.image = None;
         }
     }
 
@@ -3619,6 +3900,9 @@ impl ApplierSceneGraph {
     }
 
     fn remove_subtree(&mut self, node_id: u64) {
+        if self.focused_node_id == Some(node_id) {
+            self.focused_node_id = None;
+        }
         if let Some(node) = self.nodes.remove(&node_id) {
             for child in node.children {
                 self.remove_subtree(child);
@@ -3640,28 +3924,186 @@ impl ApplierSceneGraph {
         self.layout_subtree(self.root_id, root_rect);
     }
 
-    fn layout_subtree(&mut self, node_id: u64, rect: Rect) {
-        let (children, layout, scroll_axis, req_scroll) = match self.nodes.get_mut(&node_id) {
-            Some(node) => {
-                let mut b = rect;
-                if node.event_mask != 0 {
-                    if node.layout.width <= 0.0 {
-                        b.width = b.width.max(MIN_TOUCH_TARGET_DP);
-                    }
-                    if node.layout.height <= 0.0 {
-                        b.height = b.height.max(MIN_TOUCH_TARGET_DP);
-                    }
-                }
-                node.bounds = b;
-                (
-                    node.children.clone(),
-                    node.layout,
-                    node.scroll_axis,
-                    node.scroll_offset_px,
-                )
-            }
-            None => return,
+    /// Estimates a node's natural content width when `layout.width <= 0.0` (used for horizontal scroll
+    /// rows, action pills alongside `weight` siblings, and justified rows).
+    pub fn intrinsic_node_width(&self, node_id: u64) -> f32 {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return 0.0;
         };
+        if node.layout.width > 0.0 {
+            return node.layout.width.max(node.layout.min_w).min(node.layout.max_w);
+        }
+        let pad_w = node.layout.pad_l + node.layout.pad_r;
+        let raw_w = if let Some(txt) = &node.text {
+            if txt.text.is_empty() && node.kind != 7 {
+                pad_w
+            } else {
+                let is_headline = txt.font_size_sp >= 18.0;
+                let measured = measure_text_sized_px(&txt.text, is_headline);
+                measured + pad_w + if node.kind == 5 || node.kind == 7 { 20.0 } else { 8.0 }
+            }
+        } else if node.children.is_empty() {
+            pad_w
+        } else if node.layout.flex_dir == 1 {
+            let mut sum = 0.0_f32;
+            for &cid in &node.children {
+                sum += self.intrinsic_node_width(cid);
+            }
+            let gaps = node.layout.gap * (node.children.len().saturating_sub(1) as f32);
+            sum + gaps + pad_w
+        } else {
+            let mut max_w = 0.0_f32;
+            for &cid in &node.children {
+                max_w = max_w.max(self.intrinsic_node_width(cid));
+            }
+            max_w + pad_w
+        };
+        let min_floor = if node.event_mask != 0 && raw_w > 0.0 {
+            node.layout.min_w.max(MIN_TOUCH_TARGET_DP)
+        } else {
+            node.layout.min_w
+        };
+        if raw_w <= 0.0 && node.layout.min_w <= 0.0 {
+            0.0
+        } else {
+            raw_w.max(min_floor).min(node.layout.max_w)
+        }
+    }
+
+    /// Estimates a node's natural content height when `layout.height <= 0.0` (used for wrap-content
+    /// modal cards inside `Box`, `verticalScroll` columns, and intrinsic `Text`/`Divider`/`Row` heights).
+    pub fn intrinsic_node_height(&self, node_id: u64) -> f32 {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return 0.0;
+        };
+        if node.layout.height > 0.0 {
+            return node.layout.height;
+        }
+        let pad_h = node.layout.pad_t + node.layout.pad_b;
+        let raw_h = if node.kind == 11 {
+            // HorizontalDivider
+            2.0 + pad_h.max(4.0)
+        } else if let Some(txt) = &node.text {
+            let is_headline = txt.font_size_sp >= 18.0;
+            let line_h = if is_headline {
+                26.0
+            } else if txt.font_size_sp <= 12.0 {
+                17.0
+            } else {
+                21.0
+            };
+            let lines = if txt.max_lines != 1 && txt.text.len() > 44 {
+                ((measure_text_sized_px(&txt.text, is_headline) / 340.0).ceil() as usize).clamp(1, 6)
+            } else {
+                1
+            };
+            let base = (lines as f32) * line_h + pad_h;
+            if node.kind == 5 || node.kind == 7 {
+                base.max(MIN_TOUCH_TARGET_DP)
+            } else {
+                base
+            }
+        } else if node.children.is_empty() {
+            if node.event_mask != 0 {
+                pad_h.max(MIN_TOUCH_TARGET_DP)
+            } else {
+                pad_h
+            }
+        } else if node.layout.flex_dir == 1 || node.layout.flex_dir == 2 {
+            // Row or Box: max child height + vertical padding
+            let mut max_h = 0.0_f32;
+            for &cid in &node.children {
+                max_h = max_h.max(self.intrinsic_node_height(cid));
+            }
+            max_h + pad_h
+        } else {
+            // Column: sum of child heights + gaps + vertical padding
+            let mut sum_h = 0.0_f32;
+            for &cid in &node.children {
+                sum_h += self.intrinsic_node_height(cid);
+            }
+            let gaps = node.layout.gap * (node.children.len().saturating_sub(1) as f32);
+            sum_h + gaps + pad_h
+        };
+        if node.event_mask != 0 && raw_h > 0.0 {
+            raw_h.max(MIN_TOUCH_TARGET_DP)
+        } else {
+            raw_h
+        }
+    }
+
+    fn compute_axis_justification(
+        justify: u8,
+        count: usize,
+        base_gap: f32,
+        extra_space: f32,
+    ) -> (f32, f32) {
+        if count == 0 || extra_space <= 0.5 {
+            return (0.0, base_gap);
+        }
+        match justify {
+            1 => (extra_space * 0.5, base_gap), // Center
+            2 => (extra_space, base_gap),       // End / Bottom
+            3 => {
+                // SpaceBetween
+                if count > 1 {
+                    (0.0, base_gap + extra_space / ((count - 1) as f32))
+                } else {
+                    (0.0, base_gap)
+                }
+            }
+            4 => {
+                // SpaceEvenly
+                let slot = extra_space / ((count + 1) as f32);
+                (slot, base_gap + slot)
+            }
+            5 => {
+                // SpaceAround
+                let slot = extra_space / (count as f32);
+                (slot * 0.5, base_gap + slot)
+            }
+            _ => (0.0, base_gap),
+        }
+    }
+
+    fn layout_subtree(&mut self, node_id: u64, rect: Rect) {
+        let (effective_rect, children, layout, scroll_axis, req_scroll) =
+            match self.nodes.get_mut(&node_id) {
+                Some(node) => {
+                    let mut b = rect;
+                    if node.event_mask != 0 {
+                        if node.layout.width <= 0.0 {
+                            b.width = b.width.max(MIN_TOUCH_TARGET_DP);
+                        }
+                        if node.layout.height <= 0.0 {
+                            b.height = b.height.max(MIN_TOUCH_TARGET_DP);
+                        }
+                    }
+                    let tx = node.transform;
+                    if tx.scale_x != 1.0
+                        || tx.scale_y != 1.0
+                        || tx.offset_x != 0.0
+                        || tx.offset_y != 0.0
+                    {
+                        let sw = (b.width * tx.scale_x.max(0.0)).max(0.0);
+                        let sh = (b.height * tx.scale_y.max(0.0)).max(0.0);
+                        b.x = b.x + (b.width - sw) * 0.5 + tx.offset_x;
+                        b.y = b.y + (b.height - sh) * 0.5 + tx.offset_y;
+                        b.width = sw;
+                        b.height = sh;
+                    }
+                    node.bounds = b;
+                    (
+                        b,
+                        node.children.clone(),
+                        node.layout,
+                        node.scroll_axis,
+                        node.scroll_offset_px,
+                    )
+                }
+                None => return,
+            };
+        let rect = effective_rect;
         if children.is_empty() {
             return;
         }
@@ -3673,25 +4115,58 @@ impl ApplierSceneGraph {
 
         match layout.flex_dir {
             1 => {
-                // Row (horizontal)
-                let mut fixed_w_sum = 0.0_f32;
+                // Row (horizontal + optional horizontalScroll + weight + Arrangement justification)
+                let is_hscroll = scroll_axis == 2;
                 let mut weight_sum = 0.0_f32;
+                if !is_hscroll {
+                    for &cid in &children {
+                        if let Some(c) = self.nodes.get(&cid) {
+                            if c.layout.width <= 0.0 && c.layout.weight > 0.0 {
+                                weight_sum += c.layout.weight;
+                            }
+                        }
+                    }
+                }
+
+                let mut resolved_widths = Vec::with_capacity(children.len());
+                let mut fixed_w_sum = 0.0_f32;
                 let mut auto_count = 0_usize;
+
                 for &cid in &children {
                     if let Some(c) = self.nodes.get(&cid) {
                         if c.layout.width > 0.0 {
-                            fixed_w_sum += c.layout.width.max(c.layout.min_w).min(c.layout.max_w);
-                        } else if c.layout.weight > 0.0 {
-                            weight_sum += c.layout.weight;
+                            let w = c.layout.width.max(c.layout.min_w).min(c.layout.max_w);
+                            fixed_w_sum += w;
+                            resolved_widths.push(Some(w));
+                        } else if !is_hscroll && c.layout.weight > 0.0 {
+                            resolved_widths.push(None);
+                        } else if is_hscroll || weight_sum > 0.0 || layout.justify != 0 {
+                            let iw = self.intrinsic_node_width(cid);
+                            if iw > 0.0 {
+                                fixed_w_sum += iw;
+                                resolved_widths.push(Some(iw));
+                            } else {
+                                auto_count += 1;
+                                resolved_widths.push(None);
+                            }
                         } else {
-                            auto_count += 1;
+                            let iw = self.intrinsic_node_width(cid);
+                            if iw > 0.0 && children.len() > 1 && (c.text.is_some() || c.kind == 5) {
+                                fixed_w_sum += iw;
+                                resolved_widths.push(Some(iw));
+                            } else {
+                                auto_count += 1;
+                                resolved_widths.push(None);
+                            }
                         }
                     } else {
                         auto_count += 1;
+                        resolved_widths.push(None);
                     }
                 }
+
                 let content_w = fixed_w_sum + total_gap + layout.pad_l + layout.pad_r;
-                let eff_scroll = if scroll_axis == 2 {
+                let eff_scroll = if is_hscroll {
                     let max_scroll = (content_w - rect.width).max(0.0);
                     let clamped = req_scroll.clamp(0.0, max_scroll);
                     if let Some(n) = self.nodes.get_mut(&node_id) {
@@ -3709,15 +4184,16 @@ impl ApplierSceneGraph {
                     0.0
                 };
 
-                let mut cx = inner_x - eff_scroll;
-                for child_id in children {
+                let mut final_dims = Vec::with_capacity(children.len());
+                let mut used_w_sum = 0.0_f32;
+                for (idx, &child_id) in children.iter().enumerate() {
                     let (cw, ch) = self
                         .nodes
                         .get(&child_id)
                         .map(|c| {
-                            let w = if c.layout.width > 0.0 {
-                                c.layout.width
-                            } else if c.layout.weight > 0.0 && weight_sum > 0.0 {
+                            let w = if let Some(fw) = resolved_widths[idx] {
+                                fw
+                            } else if !is_hscroll && c.layout.weight > 0.0 && weight_sum > 0.0 {
                                 rem_w * (c.layout.weight / weight_sum)
                             } else {
                                 auto_slice_w
@@ -3725,34 +4201,71 @@ impl ApplierSceneGraph {
                             let h = if c.layout.height > 0.0 {
                                 c.layout.height
                             } else {
-                                inner_h
+                                let ih = self.intrinsic_node_height(child_id);
+                                if ih > 0.0 && ih < inner_h && (c.text.is_some() || c.kind == 5 || c.visual.bg_rgba != 0 || c.visual.border_w > 0.0) {
+                                    ih
+                                } else {
+                                    inner_h
+                                }
                             };
                             (w.max(c.layout.min_w).min(c.layout.max_w), h)
                         })
                         .unwrap_or((auto_slice_w, inner_h));
+                    used_w_sum += cw;
+                    final_dims.push((child_id, cw, ch));
+                }
+
+                let extra_w = if is_hscroll {
+                    0.0
+                } else {
+                    (inner_w - used_w_sum - total_gap).max(0.0)
+                };
+                let (start_dx, eff_gap) = Self::compute_axis_justification(
+                    layout.justify,
+                    final_dims.len(),
+                    layout.gap,
+                    extra_w,
+                );
+
+                let mut cx = inner_x - eff_scroll + start_dx;
+                for (child_id, cw, ch) in final_dims {
                     let cy = match layout.align {
                         1 => inner_y + ((inner_h - ch) * 0.5).max(0.0), // CenterVertically
                         2 => inner_y + (inner_h - ch).max(0.0),         // Bottom
                         _ => inner_y,
                     };
                     self.layout_subtree(child_id, Rect::new(cx, cy, cw, ch));
-                    cx += cw + layout.gap;
+                    cx += cw + eff_gap;
                 }
             }
             2 => {
-                // Box (stack with 9-point Alignment + optional vertical scroll)
+                // Box (stack with 9-point Alignment + wrap-content modal cards + optional vertical scroll)
                 let mut max_child_h = 0.0_f32;
+                let mut child_natural_heights = Vec::with_capacity(children.len());
                 for &cid in &children {
-                    if let Some(c) = self.nodes.get(&cid) {
-                        let ch = if c.layout.height > 0.0 {
+                    let ch = if let Some(c) = self.nodes.get(&cid) {
+                        if c.layout.height > 0.0 {
                             c.layout.height
+                        } else if scroll_axis == 1 {
+                            let ih = self.intrinsic_node_height(cid);
+                            if ih > 0.0 { ih } else { inner_h }
+                        } else if c.layout.flex_dir == 0 && !c.children.is_empty() && (c.visual.bg_rgba != 0 || c.visual.border_w > 0.0 || c.shader.shader_id != 0) {
+                            // Wrap-content modal/popup card Column inside an aligned Box
+                            let ih = self.intrinsic_node_height(cid);
+                            if ih > 0.0 { ih.min(inner_h) } else { inner_h }
+                        } else if c.text.is_some() || c.kind == 5 {
+                            let ih = self.intrinsic_node_height(cid);
+                            if ih > 0.0 { ih.min(inner_h) } else { inner_h }
                         } else {
                             inner_h
-                        };
-                        if ch > max_child_h {
-                            max_child_h = ch;
                         }
+                    } else {
+                        inner_h
+                    };
+                    if ch > max_child_h {
+                        max_child_h = ch;
                     }
+                    child_natural_heights.push(ch);
                 }
                 let content_h = max_child_h + layout.pad_t + layout.pad_b;
                 let eff_scroll = if scroll_axis == 1 {
@@ -3774,22 +4287,23 @@ impl ApplierSceneGraph {
                 };
                 let box_inner_w = (inner_w - scroll_gutter).max(0.0);
 
-                for child_id in children {
+                for (idx, child_id) in children.into_iter().enumerate() {
+                    let resolved_h = child_natural_heights[idx];
                     let (cw, ch) = self
                         .nodes
                         .get(&child_id)
                         .map(|c| {
                             let w = if c.layout.width > 0.0 {
                                 c.layout.width.min(if scroll_gutter > 0.0 { box_inner_w } else { c.layout.width })
+                            } else if (c.text.is_some() || c.kind == 5 || (c.layout.flex_dir == 1 && c.visual.bg_rgba != 0))
+                                && (layout.align == 1 || layout.align == 2 || layout.align == 4 || layout.align == 5 || layout.align == 7 || layout.align == 8)
+                            {
+                                let iw = self.intrinsic_node_width(child_id);
+                                if iw > 0.0 { iw.min(box_inner_w) } else { box_inner_w }
                             } else {
                                 box_inner_w
                             };
-                            let h = if c.layout.height > 0.0 {
-                                c.layout.height
-                            } else {
-                                inner_h
-                            };
-                            (w.max(c.layout.min_w).min(c.layout.max_w), h)
+                            (w.max(c.layout.min_w).min(c.layout.max_w), resolved_h)
                         })
                         .unwrap_or((box_inner_w, inner_h));
                     let dx = match layout.align {
@@ -3810,25 +4324,47 @@ impl ApplierSceneGraph {
                 }
             }
             _ => {
-                // Column (vertical default + optional vertical scroll)
-                let mut fixed_h_sum = 0.0_f32;
+                // Column (vertical default + intrinsic heights + optional vertical scroll + Arrangement justification)
+                let is_vscroll = scroll_axis == 1;
                 let mut weight_sum = 0.0_f32;
+                if !is_vscroll {
+                    for &cid in &children {
+                        if let Some(c) = self.nodes.get(&cid) {
+                            if c.layout.height <= 0.0 && c.layout.weight > 0.0 {
+                                weight_sum += c.layout.weight;
+                            }
+                        }
+                    }
+                }
+
+                let mut resolved_heights = Vec::with_capacity(children.len());
+                let mut fixed_h_sum = 0.0_f32;
                 let mut auto_count = 0_usize;
                 for &cid in &children {
                     if let Some(c) = self.nodes.get(&cid) {
                         if c.layout.height > 0.0 {
                             fixed_h_sum += c.layout.height;
-                        } else if c.layout.weight > 0.0 {
-                            weight_sum += c.layout.weight;
+                            resolved_heights.push(Some(c.layout.height));
+                        } else if !is_vscroll && c.layout.weight > 0.0 {
+                            resolved_heights.push(None);
                         } else {
-                            auto_count += 1;
+                            let ih = self.intrinsic_node_height(cid);
+                            if ih > 0.0 {
+                                fixed_h_sum += ih;
+                                resolved_heights.push(Some(ih));
+                            } else {
+                                auto_count += 1;
+                                resolved_heights.push(None);
+                            }
                         }
                     } else {
                         auto_count += 1;
+                        resolved_heights.push(None);
                     }
                 }
+
                 let content_h = fixed_h_sum + total_gap + layout.pad_t + layout.pad_b;
-                let eff_scroll = if scroll_axis == 1 {
+                let eff_scroll = if is_vscroll {
                     let max_scroll = (content_h - rect.height).max(0.0);
                     let clamped = req_scroll.clamp(0.0, max_scroll);
                     if let Some(n) = self.nodes.get_mut(&node_id) {
@@ -3839,7 +4375,7 @@ impl ApplierSceneGraph {
                 } else {
                     0.0
                 };
-                let scroll_gutter = if scroll_axis == 1 && content_h > rect.height + 2.0 {
+                let scroll_gutter = if is_vscroll && content_h > rect.height + 2.0 {
                     10.0
                 } else {
                     0.0
@@ -3852,20 +4388,24 @@ impl ApplierSceneGraph {
                     0.0
                 };
 
-                let mut cy = inner_y - eff_scroll;
-                for child_id in children {
+                let mut final_dims = Vec::with_capacity(children.len());
+                let mut used_h_sum = 0.0_f32;
+                for (idx, &child_id) in children.iter().enumerate() {
                     let (cw, ch) = self
                         .nodes
                         .get(&child_id)
                         .map(|c| {
                             let w = if c.layout.width > 0.0 {
                                 c.layout.width.min(if scroll_gutter > 0.0 { col_inner_w } else { c.layout.width })
+                            } else if layout.align != 0 && (c.text.is_some() || c.kind == 5) {
+                                let iw = self.intrinsic_node_width(child_id);
+                                if iw > 0.0 { iw.min(col_inner_w) } else { col_inner_w }
                             } else {
                                 col_inner_w
                             };
-                            let h = if c.layout.height > 0.0 {
-                                c.layout.height
-                            } else if c.layout.weight > 0.0 && weight_sum > 0.0 {
+                            let h = if let Some(fh) = resolved_heights[idx] {
+                                fh
+                            } else if !is_vscroll && c.layout.weight > 0.0 && weight_sum > 0.0 {
                                 rem_h * (c.layout.weight / weight_sum)
                             } else {
                                 auto_slice_h
@@ -3873,13 +4413,31 @@ impl ApplierSceneGraph {
                             (w.max(c.layout.min_w).min(c.layout.max_w), h)
                         })
                         .unwrap_or((col_inner_w, auto_slice_h));
+                    used_h_sum += ch;
+                    final_dims.push((child_id, cw, ch));
+                }
+
+                let extra_h = if is_vscroll {
+                    0.0
+                } else {
+                    (inner_h - used_h_sum - total_gap).max(0.0)
+                };
+                let (start_dy, eff_gap) = Self::compute_axis_justification(
+                    layout.justify,
+                    final_dims.len(),
+                    layout.gap,
+                    extra_h,
+                );
+
+                let mut cy = inner_y - eff_scroll + start_dy;
+                for (child_id, cw, ch) in final_dims {
                     let cx = match layout.align {
                         1 => inner_x + ((col_inner_w - cw) * 0.5).max(0.0), // CenterHorizontally
                         2 => inner_x + (col_inner_w - cw).max(0.0),         // End
                         _ => inner_x,
                     };
                     self.layout_subtree(child_id, Rect::new(cx, cy, cw, ch));
-                    cy += ch + layout.gap;
+                    cy += ch + eff_gap;
                 }
             }
         }
@@ -3892,6 +4450,9 @@ impl ApplierSceneGraph {
 
     fn hit_test_node(&self, node_id: u64, pt: Point, required_mask: u32) -> Option<u64> {
         let node = self.nodes.get(&node_id)?;
+        if node.transform.opacity <= 0.02 || node.bounds.width <= 0.5 || node.bounds.height <= 0.5 {
+            return None;
+        }
         if (node.visual.clip != 0 || node.scroll_axis != 0) && !node.bounds.contains(pt) {
             return None;
         }
@@ -3907,23 +4468,56 @@ impl ApplierSceneGraph {
     }
 
     /// Deepest-first scroll target lookup with browser-style scroll chaining: skips nested `verticalScroll`
-    /// containers that either have no overflow or are already pinned at the requested scroll boundary.
+    /// or `horizontalScroll` containers that either have no overflow, do not match the dominant drag axis,
+    /// or are already pinned at the requested scroll boundary.
     pub fn hit_test_scroll(&self, pt: Point, delta_y: f32) -> Option<(u64, f32)> {
-        self.hit_test_scroll_node(self.root_id, pt, delta_y)
+        self.hit_test_scroll_2d(pt, 0.0, delta_y)
+            .map(|(id, max_s, _)| (id, max_s))
     }
 
-    fn hit_test_scroll_node(&self, node_id: u64, pt: Point, delta_y: f32) -> Option<(u64, f32)> {
+    pub fn hit_test_scroll_2d(
+        &self,
+        pt: Point,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Option<(u64, f32, f32)> {
+        self.hit_test_scroll_node_2d(self.root_id, pt, delta_x, delta_y)
+    }
+
+    fn hit_test_scroll_node_2d(
+        &self,
+        node_id: u64,
+        pt: Point,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Option<(u64, f32, f32)> {
         let node = self.nodes.get(&node_id)?;
+        if node.transform.opacity <= 0.02 || node.bounds.width <= 0.5 || node.bounds.height <= 0.5 {
+            return None;
+        }
         if (node.visual.clip != 0 || node.scroll_axis != 0) && !node.bounds.contains(pt) {
             return None;
         }
         for &child_id in node.children.iter().rev() {
-            if let Some(hit) = self.hit_test_scroll_node(child_id, pt, delta_y) {
+            if let Some(hit) = self.hit_test_scroll_node_2d(child_id, pt, delta_x, delta_y) {
                 return Some(hit);
             }
         }
         if (node.event_mask & event_mask::SCROLL) != 0 && node.bounds.contains(pt) {
-            if node.scroll_axis == 1 {
+            if node.scroll_axis == 2 && delta_x.abs() > 0.1 && delta_x.abs() >= delta_y.abs() {
+                let max_scroll = (node.content_extent_px - node.bounds.width).max(0.0);
+                if max_scroll <= 1.0 {
+                    return None;
+                }
+                if delta_x > 0.0 && node.eff_scroll_px >= max_scroll - 0.5 {
+                    return None;
+                }
+                if delta_x < 0.0 && node.eff_scroll_px <= 0.5 {
+                    return None;
+                }
+                return Some((node_id, max_scroll, delta_x));
+            }
+            if node.scroll_axis == 1 && delta_y.abs() > 0.1 {
                 let max_scroll = (node.content_extent_px - node.bounds.height).max(0.0);
                 if max_scroll <= 1.0 {
                     return None;
@@ -3934,9 +4528,8 @@ impl ApplierSceneGraph {
                 if delta_y < 0.0 && node.eff_scroll_px <= 0.5 {
                     return None;
                 }
-                return Some((node_id, max_scroll));
+                return Some((node_id, max_scroll, delta_y));
             }
-            return Some((node_id, -1.0));
         }
         None
     }
@@ -3951,6 +4544,7 @@ impl ApplierSceneGraph {
                     && (n.visual.bg_rgba != 0
                         || n.visual.border_w > 0.0
                         || n.shader.shader_id != 0
+                        || n.image.is_some()
                         || n.text.is_some())
             })
     }
@@ -3974,38 +4568,43 @@ impl ApplierSceneGraph {
         power_mode: PowerMode,
     ) -> (Vec<SdfPrimitiveInstance>, usize) {
         let mut out = Vec::with_capacity(self.nodes.len() * 4 + 64);
-        let bg_col = theme.colors.background.to_array();
-        let full_clip = [
-            0.0,
-            0.0,
-            viewport.width.max(1.0),
-            viewport.height.max(1.0),
-        ];
-        let bg_mat = if power_mode == PowerMode::PowerSaving {
-            ShaderMaterialId::StandardSdf
-        } else {
-            ShaderMaterialId::ElectricJellyfish
-        };
-        out.push(SdfPrimitiveInstance {
-            rect: full_clip,
-            corner_radii: [0.0; 4],
-            clip_rect: full_clip,
-            fill_color_start: bg_col,
-            fill_color_end: bg_col,
-            border_color: [0.0; 4],
-            shadow_color: [0.0; 4],
-            params: [
+        if !self.transparent_backdrop {
+            let bg_col = theme.colors.background.to_array();
+            let full_clip = [
                 0.0,
                 0.0,
-                2.0,
-                bg_mat as u32 as f32,
-            ],
-        });
+                viewport.width.max(1.0),
+                viewport.height.max(1.0),
+            ];
+            let bg_mat = if power_mode == PowerMode::PowerSaving {
+                ShaderMaterialId::StandardSdf
+            } else {
+                ShaderMaterialId::ElectricJellyfish
+            };
+            out.push(SdfPrimitiveInstance {
+                rect: full_clip,
+                corner_radii: [0.0; 4],
+                clip_rect: full_clip,
+                fill_color_start: bg_col,
+                fill_color_end: bg_col,
+                border_color: [0.0; 4],
+                shadow_color: [0.0; 4],
+                params: [
+                    0.0,
+                    0.0,
+                    2.0,
+                    bg_mat as u32 as f32,
+                ],
+            });
+        }
 
         let mut widget_nodes = 0_usize;
         self.emit_node_gpu_instances(
             self.root_id,
             Rect::new(0.0, 0.0, viewport.width.max(1.0), viewport.height.max(1.0)),
+            1.0,
+            0.0,
+            0.0,
             theme,
             &mut out,
             &mut widget_nodes,
@@ -4017,6 +4616,9 @@ impl ApplierSceneGraph {
         &self,
         node_id: u64,
         parent_clip: Rect,
+        inherited_alpha: f32,
+        inherited_rot_y: f32,
+        inherited_rot_z: f32,
         theme: &ThemeDescriptor,
         out: &mut Vec<SdfPrimitiveInstance>,
         widget_nodes: &mut usize,
@@ -4024,6 +4626,15 @@ impl ApplierSceneGraph {
         let Some(node) = self.nodes.get(&node_id) else {
             return;
         };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        if eff_alpha <= 0.004 {
+            return;
+        }
+        let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
+        let eff_rot_z = inherited_rot_z + node.transform.rot_z_rad;
+        if eff_rot_y.abs() >= 0.0005 && !iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y) {
+            return;
+        }
         let b = node.bounds;
         if b.width <= 0.5 || b.height <= 0.5 {
             return;
@@ -4038,6 +4649,10 @@ impl ApplierSceneGraph {
             parent_clip
         };
 
+        let atlas_uv_opt = node
+            .image_hash
+            .and_then(|h| self.image_atlas.entries.get(&h).copied());
+
         let has_box = node_id != self.root_id
             && (node.visual.bg_rgba != 0
                 || node.visual.border_w > 0.0
@@ -4050,43 +4665,63 @@ impl ApplierSceneGraph {
         if has_box {
             *widget_nodes += 1;
             let is_pressed = self.pressed_node_id == Some(node_id);
-            let fill_c = if node.visual.bg_rgba != 0 {
+            let mut fill_c = if node.visual.bg_rgba != 0 {
                 Color::from_argb(node.visual.bg_rgba)
             } else if node.kind == 5 {
                 theme.colors.primary.with_alpha(0.76)
             } else {
                 theme.colors.surface_container.with_alpha(0.68)
             };
-            let border_c = if node.visual.border_rgba != 0 {
+            fill_c.a = (fill_c.a * eff_alpha).clamp(0.0, 1.0);
+
+            let is_focused_text_field = node.kind == 7 && self.focused_node_id == Some(node_id);
+            let mut border_c = if node.visual.border_rgba != 0 {
                 Color::from_argb(node.visual.border_rgba)
+            } else if is_focused_text_field {
+                theme.colors.primary
+            } else if node.kind == 7 {
+                theme.colors.outline.with_alpha(0.45)
             } else {
                 theme.colors.outline
             };
-            let mat = if node.image.is_some() {
-                ShaderMaterialId::TexturedImage
-            } else if node.shader.shader_id == 0 {
-                ShaderMaterialId::StandardSdf
+            border_c.a = (border_c.a * eff_alpha).clamp(0.0, 1.0);
+
+            let is_global_atmo_shader = (17..=22).contains(&node.shader.shader_id);
+            let border_fx = if is_global_atmo_shader {
+                BorderShaderEffect::None
             } else {
-                ShaderMaterialId::from_u32(node.shader.shader_id as u32)
+                match node.shader.p3.round() as i32 {
+                    1 => BorderShaderEffect::FireBorder,
+                    2 => BorderShaderEffect::GentleSmokeBorder,
+                    3 => BorderShaderEffect::PulsingFieryBorder,
+                    4 => BorderShaderEffect::PrismaticAuraBorder,
+                    5 => BorderShaderEffect::CandlelightRimBorder,
+                    6 => BorderShaderEffect::FrostCrystalBorder,
+                    _ => BorderShaderEffect::None,
+                }
             };
-            let border_fx = match node.shader.p3.round() as i32 {
-                1 => BorderShaderEffect::FireBorder,
-                2 => BorderShaderEffect::GentleSmokeBorder,
-                3 => BorderShaderEffect::PulsingFieryBorder,
-                _ => BorderShaderEffect::None,
-            };
-            let shadow_blur = if border_fx != BorderShaderEffect::None {
-                6.0
-            } else {
+            if is_global_atmo_shader && node.visual.bg_rgba == 0 {
+                let req_i = if node.shader.p0 > 0.01 { node.shader.p0 } else { 0.68 };
+                fill_c = Color::rgba(1.0, 1.0, 1.0, (req_i.clamp(0.05, 1.0) * eff_alpha).clamp(0.0, 1.0));
+            }
+            let radius = if is_global_atmo_shader {
                 0.0
-            };
-            let radius = if node.visual.corner_radius > 0.0 {
+            } else if node.visual.corner_radius > 0.0 {
                 node.visual.corner_radius
             } else {
                 theme.shapes.radius_sm
             };
-            let bw = if node.visual.border_w > 0.0 {
+            let is_tinted_jelly_backdrop =
+                node.shader.shader_id == ShaderMaterialId::ElectricJellyfish as u8
+                    && node.shader.p2 > 0.25;
+            let bw = if is_global_atmo_shader || (is_tinted_jelly_backdrop && node.visual.border_w == 0.0) {
+                0.0
+            } else if node.visual.border_w > 0.0 {
                 node.visual.border_w
+            } else if is_focused_text_field {
+                1.8
+            } else if node.kind == 7 {
+                1.0
             } else if node.visual.border_rgba != 0 {
                 theme.shapes.border_width.max(1.2)
             } else {
@@ -4097,21 +4732,203 @@ impl ApplierSceneGraph {
             } else {
                 b.to_array()
             };
-            out.push(SdfPrimitiveInstance {
-                rect: box_rect,
-                corner_radii: [radius; 4],
-                clip_rect: node_clip.to_array(),
-                fill_color_start: fill_c.to_array(),
-                fill_color_end: fill_c.to_array(),
-                border_color: border_c.to_array(),
-                shadow_color: [0.0, 0.0, 0.0, 0.28],
-                params: [
-                    bw,
-                    shadow_blur,
-                    theme.shapes.shape_exponent_p,
-                    pack_material_and_border(mat, border_fx),
-                ],
-            });
+
+            if let Some(uv_rect) = atlas_uv_opt {
+                // Render optional background pill/plate first if explicit non-zero bg_rgba was set
+                if node.visual.bg_rgba != 0 && fill_c.a > 0.01 {
+                    let plate_mat = if node.shader.shader_id != 0
+                        && node.shader.shader_id != ShaderMaterialId::IconAtlas as u8
+                    {
+                        ShaderMaterialId::from_u32(node.shader.shader_id as u32)
+                    } else {
+                        ShaderMaterialId::StandardSdf
+                    };
+                    let plate_p = if node.shader.p2 >= 5.5 {
+                        node.shader.p2.clamp(5.5, 24.0)
+                    } else {
+                        theme.shapes.shape_exponent_p
+                    };
+                    out.push(SdfPrimitiveInstance {
+                        rect: box_rect,
+                        corner_radii: [radius; 4],
+                        clip_rect: node_clip.to_array(),
+                        fill_color_start: fill_c.to_array(),
+                        fill_color_end: fill_c.to_array(),
+                        border_color: border_c.to_array(),
+                        shadow_color: [0.0, 0.0, 0.0, 0.24 * eff_alpha],
+                        params: [
+                            bw,
+                            4.0,
+                            plate_p,
+                            pack_material_border_and_rot(plate_mat, border_fx, eff_rot_y, eff_rot_z),
+                        ],
+                    });
+                }
+                let sheen = if node.shader.shader_id == ShaderMaterialId::IconAtlas as u8 {
+                    node.shader.p0.clamp(0.0, 1.0)
+                } else {
+                    0.14
+                };
+                let icon_exponent = if node.shader.shader_id == ShaderMaterialId::IconAtlas as u8
+                    && node.shader.p1 >= 1.0
+                {
+                    node.shader.p1.clamp(1.0, 24.0)
+                } else {
+                    theme.shapes.shape_exponent_p
+                };
+                let glow_int = if node.shader.shader_id == ShaderMaterialId::IconAtlas as u8
+                    && node.shader.p2 > 0.01
+                {
+                    node.shader.p2.clamp(0.08, 1.15)
+                } else {
+                    0.75
+                };
+                let icon_bw = if node.visual.bg_rgba == 0 {
+                    if border_fx != BorderShaderEffect::None {
+                        (if bw > 0.0 { bw } else { 1.15 }) * (0.48 + 0.56 * glow_int)
+                    } else if bw > 0.0 {
+                        bw
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                out.push(SdfPrimitiveInstance {
+                    rect: box_rect,
+                    corner_radii: uv_rect,
+                    clip_rect: node_clip.to_array(),
+                    fill_color_start: [1.0, 1.0, 1.0, eff_alpha],
+                    fill_color_end: [radius, sheen, glow_int, 0.0],
+                    border_color: if node.visual.bg_rgba == 0 {
+                        border_c.to_array()
+                    } else {
+                        [0.0; 4]
+                    },
+                    shadow_color: if node.visual.bg_rgba == 0 {
+                        [0.0, 0.0, 0.0, 0.26 * eff_alpha]
+                    } else {
+                        [0.0; 4]
+                    },
+                    params: [
+                        icon_bw,
+                        if node.visual.bg_rgba == 0 { 4.5 } else { 0.0 },
+                        icon_exponent,
+                        pack_material_border_and_rot(
+                            ShaderMaterialId::IconAtlas,
+                            if node.visual.bg_rgba == 0 {
+                                border_fx
+                            } else {
+                                BorderShaderEffect::None
+                            },
+                            eff_rot_y,
+                            eff_rot_z,
+                        ),
+                    ],
+                });
+            } else {
+                let mat = if node.image.is_some() {
+                    ShaderMaterialId::TexturedImage
+                } else if node.shader.shader_id == 0 {
+                    ShaderMaterialId::StandardSdf
+                } else {
+                    ShaderMaterialId::from_u32(node.shader.shader_id as u32)
+                };
+                let shadow_blur = if is_global_atmo_shader {
+                    0.0
+                } else if border_fx != BorderShaderEffect::None {
+                    6.0
+                } else {
+                    3.0
+                };
+                let shape_p = if is_global_atmo_shader {
+                    theme.shapes.shape_exponent_p
+                } else if node.shader.p2 >= 5.5 {
+                    node.shader.p2.clamp(5.5, 24.0)
+                } else if node.shader.p2 >= 1.0 && node.shader.shader_id == 0 {
+                    node.shader.p2.clamp(1.0, 24.0)
+                } else {
+                    theme.shapes.shape_exponent_p
+                };
+                let inst_end_c = if mat == ShaderMaterialId::TranslucentJellyfish {
+                    [
+                        border_c.r,
+                        border_c.g,
+                        border_c.b,
+                        if node.shader.p1 > 0.5 { 1.0 } else { 0.0 },
+                    ]
+                } else if (17..=20).contains(&node.shader.shader_id)
+                    || node.shader.shader_id == ShaderMaterialId::GlobalMonarchButterflies as u8
+                {
+                    let size_scale = if node.shader.p3 > 0.05 {
+                        node.shader.p3.clamp(0.35, 2.20)
+                    } else {
+                        1.0
+                    };
+                    [
+                        node.shader.p1.clamp(0.0, 1.0),
+                        node.shader.p2.clamp(0.0, 1.0),
+                        size_scale,
+                        2.0,
+                    ]
+                } else {
+                    fill_c.to_array()
+                };
+                // GlobalMonarchButterflies: simulate the flock once per frame on the CPU and upload one
+                // zero-area pose record per butterfly right before the overlay instance.
+                let mut atmo_shadow_c = [0.0_f32; 4];
+                if mat == ShaderMaterialId::GlobalMonarchButterflies {
+                    let mon_params = iguanodon_shaders::monarch::MonarchParams {
+                        intensity: fill_c.a,
+                        density: inst_end_c[0],
+                        variation: inst_end_c[1],
+                        size_scale: inst_end_c[2],
+                    };
+                    let perches = iguanodon_shaders::monarch::select_perches(
+                        out,
+                        box_rect,
+                        mon_params.density,
+                        self.shader_time_sec,
+                    );
+                    let records = iguanodon_shaders::monarch::pose_instances(
+                        box_rect,
+                        self.shader_time_sec,
+                        mon_params,
+                        &perches,
+                    );
+                    atmo_shadow_c = [records.len() as f32, iguanodon_shaders::monarch::POSE_MAGIC, 0.0, 0.0];
+                    out.extend(records);
+                }
+                let inst_border_c = if mat == ShaderMaterialId::ElectricJellyfish && node.shader.p2 > 0.25 {
+                    [
+                        border_c.r,
+                        border_c.g,
+                        border_c.b,
+                        if node.shader.p2 > 0.75 { 2.0 } else { 1.5 },
+                    ]
+                } else {
+                    border_c.to_array()
+                };
+                out.push(SdfPrimitiveInstance {
+                    rect: box_rect,
+                    corner_radii: [radius; 4],
+                    clip_rect: node_clip.to_array(),
+                    fill_color_start: fill_c.to_array(),
+                    fill_color_end: inst_end_c,
+                    border_color: inst_border_c,
+                    shadow_color: if is_global_atmo_shader {
+                        atmo_shadow_c
+                    } else {
+                        [0.0, 0.0, 0.0, 0.28 * eff_alpha]
+                    },
+                    params: [
+                        bw,
+                        shadow_blur,
+                        shape_p,
+                        pack_material_border_and_rot(mat, border_fx, eff_rot_y, eff_rot_z),
+                    ],
+                });
+            }
             if let Some(&smoke_age) = self.smoking_nodes.get(&node_id) {
                 let u = (smoke_age / 0.75).clamp(0.0, 1.0);
                 let smoke_a = (u * (1.0 - u) * 4.0) * 0.20;
@@ -4128,9 +4945,11 @@ impl ApplierSceneGraph {
                             0.0,
                             0.0,
                             theme.shapes.shape_exponent_p,
-                            pack_material_and_border(
+                            pack_material_border_and_rot(
                                 ShaderMaterialId::GentleSmoke,
                                 BorderShaderEffect::None,
+                                eff_rot_y,
+                                eff_rot_z,
                             ),
                         ],
                     });
@@ -4140,13 +4959,14 @@ impl ApplierSceneGraph {
 
         if let Some(txt) = &node.text {
             if !txt.text.is_empty() {
-                let col = if txt.color_rgba != 0 {
+                let mut col = if txt.color_rgba != 0 {
                     Color::from_argb(txt.color_rgba)
                 } else if node.kind == 5 {
                     theme.colors.on_primary
                 } else {
                     theme.colors.on_surface
                 };
+                col.a = (col.a * eff_alpha).clamp(0.0, 1.0);
                 let is_headline = txt.font_size_sp >= 18.0;
                 let text_w = measure_text_sized_px(&txt.text, is_headline);
                 let tx = match node.layout.align {
@@ -4173,19 +4993,30 @@ impl ApplierSceneGraph {
                         b.height + 12.0,
                     ))
                 };
-                push_gpu_text_glyphs(
+                push_gpu_text_glyphs_rot_yz(
                     out,
                     Point::new(tx, ty),
                     &txt.text,
                     col,
                     text_clip,
                     is_headline,
+                    eff_rot_y,
+                    eff_rot_z,
                 );
             }
         }
 
         for &child_id in &node.children {
-            self.emit_node_gpu_instances(child_id, node_clip, theme, out, widget_nodes);
+            self.emit_node_gpu_instances(
+                child_id,
+                node_clip,
+                eff_alpha,
+                eff_rot_y,
+                eff_rot_z,
+                theme,
+                out,
+                widget_nodes,
+            );
         }
 
         // Render sleek crimson scrollbar indicator when vertically overflowing
@@ -4949,6 +5780,15 @@ impl IguanodonTestHarness {
         }
     }
 
+    /// Cancels any active touch press / drag without emitting a tap `Click` (invoked when a touch gesture
+    /// transitions into a swipe, pinch, or scroll pan).
+    pub fn on_pointer_cancel(&mut self) {
+        self.active_scroll_drag = None;
+        self.active_slider_drag = false;
+        self.applier_scene.pressed_node_id = None;
+        self.applier_scene.active_drag_node_id = None;
+    }
+
     /// Coordinate-based primary button / touch press handler for interactive windowing.
     pub fn on_pointer_down(&mut self, pt: Point, is_right_button: bool) {
         use bench_nodes::*;
@@ -4960,24 +5800,36 @@ impl IguanodonTestHarness {
         // Canonical benchmark nodes (IDs < 100) are hit-tested against `self.app.layout` below
         // using their exact visual bounds so equal-slice Applier containers never intercept taps.
         if is_right_button {
+            // Long-press / secondary click cancels any pending primary tap so ACTION_UP won't fire Click too
+            self.applier_scene.pressed_node_id = None;
+            self.applier_scene.active_drag_node_id = None;
             if let Some(hit_id) = self
                 .applier_scene
                 .hit_test_masked(pt, event_mask::LONG_CLICK | event_mask::CLICK)
             {
                 if hit_id >= 100 {
-                    self.push_reverse_event(ReverseUiEvent {
-                        event_type: ReverseEventType::LongOrSecondaryClick,
-                        flags: 1,
-                        aux_u32: 0,
-                        node_id: hit_id,
-                        f0: pt.x,
-                        f1: pt.y,
-                        f2: 0.0,
-                        f3: 0.0,
-                    });
+                    let has_long_click = self
+                        .applier_scene
+                        .nodes
+                        .get(&hit_id)
+                        .map(|n| (n.event_mask & event_mask::LONG_CLICK) != 0)
+                        .unwrap_or(false);
+                    if has_long_click {
+                        self.push_reverse_event(ReverseUiEvent {
+                            event_type: ReverseEventType::LongOrSecondaryClick,
+                            flags: 1,
+                            aux_u32: 0,
+                            node_id: hit_id,
+                            f0: pt.x,
+                            f1: pt.y,
+                            f2: 0.0,
+                            f3: 0.0,
+                        });
+                    }
                 }
             }
         } else {
+            self.applier_scene.pressed_node_id = None;
             if let Some(drag_id) = self.applier_scene.hit_test_masked(pt, event_mask::DRAG) {
                 if drag_id >= 100 {
                     self.applier_scene.active_drag_node_id = Some((drag_id, pt));
@@ -5009,33 +5861,24 @@ impl IguanodonTestHarness {
                 .hit_test_masked(pt, event_mask::CLICK | event_mask::TEXT_INPUT)
             {
                 if click_id >= 100 {
-                    let is_btn = self
+                    let is_text_input = self
                         .applier_scene
                         .nodes
                         .get(&click_id)
-                        .map(|n| n.kind == 5)
+                        .map(|n| (n.event_mask & event_mask::TEXT_INPUT) != 0)
                         .unwrap_or(false);
-                    self.applier_scene.focused_node_id = Some(click_id);
-                    self.applier_scene.pressed_node_id = Some(click_id);
-                    if is_btn {
-                        self.applier_scene.smoking_nodes.insert(click_id, 0.0);
+                    if is_text_input {
+                        self.applier_scene.focused_node_id = Some(click_id);
                     }
+                    self.applier_scene.pressed_node_id = Some(click_id);
                     self.applier_scene.press_jello_spring.value = 1.0;
                     self.applier_scene.press_jello_spring.set_target(0.0);
-                    self.applier_scene.press_smoke_spring.value = 1.0;
-                    self.applier_scene.press_smoke_spring.set_target(0.0);
-                    self.push_reverse_event(ReverseUiEvent {
-                        event_type: ReverseEventType::Click,
-                        flags: 0,
-                        aux_u32: 0,
-                        node_id: click_id,
-                        f0: pt.x,
-                        f1: pt.y,
-                        f2: 0.0,
-                        f3: 0.0,
-                    });
                 }
             }
+        }
+
+        if self.applier_scene.is_custom_app_scene() {
+            return;
         }
 
         if is_right_button {
@@ -5197,12 +6040,47 @@ impl IguanodonTestHarness {
         }
     }
 
-    /// Coordinate-based primary button / touch release handler (commits drag-and-drop if active).
+    /// Coordinate-based primary button / touch release handler (commits tap Click on `pressed_node_id`
+    /// if pointer was not cancelled and still hits `pressed_node_id`, and commits drag-and-drop if active).
     pub fn on_pointer_up(&mut self, pt: Point) {
         self.app.pointer_pos = pt;
         self.active_scroll_drag = None;
         self.active_slider_drag = false;
         self.applier_scene.active_drag_node_id = None;
+
+        if let Some(pressed_id) = self.applier_scene.pressed_node_id.take() {
+            let released_hit = self
+                .applier_scene
+                .hit_test_masked(pt, event_mask::CLICK | event_mask::TEXT_INPUT);
+            if released_hit == Some(pressed_id) && pressed_id >= 100 {
+                let is_btn = self
+                    .applier_scene
+                    .nodes
+                    .get(&pressed_id)
+                    .map(|n| n.kind == 5)
+                    .unwrap_or(false);
+                if is_btn {
+                    self.applier_scene.smoking_nodes.insert(pressed_id, 0.0);
+                }
+                self.applier_scene.press_smoke_spring.value = 1.0;
+                self.applier_scene.press_smoke_spring.set_target(0.0);
+                self.push_reverse_event(ReverseUiEvent {
+                    event_type: ReverseEventType::Click,
+                    flags: 0,
+                    aux_u32: 0,
+                    node_id: pressed_id,
+                    f0: pt.x,
+                    f1: pt.y,
+                    f2: 0.0,
+                    f3: 0.0,
+                });
+            }
+        }
+
+        if self.applier_scene.is_custom_app_scene() {
+            return;
+        }
+
         if self.app.drag_drop.active_drag.is_some() {
             let hovered = self.app.layout.hit_test(bench_nodes::ROOT, pt);
             self.app.drag_drop.update_drag(pt, hovered);
@@ -5216,31 +6094,44 @@ impl IguanodonTestHarness {
         }
     }
 
-    /// Coordinate-based mouse wheel scroll handler.
-    pub fn on_scroll_wheel(&mut self, pt: Point, delta_y: f32) {
+    /// 2D touch-pan & trackpad scroll handler supporting both `verticalScroll` (`delta_y`)
+    /// and `horizontalScroll` (`delta_x`) containers with axis-aware scroll chaining.
+    pub fn on_scroll_2d(&mut self, pt: Point, delta_x: f32, delta_y: f32) {
         if self.applier_scene.active_drag_node_id.is_some() {
             return;
         }
-        if let Some((scroll_id, max_scroll)) = self.applier_scene.hit_test_scroll(pt, delta_y) {
+        if let Some((scroll_id, max_scroll, eff_delta)) =
+            self.applier_scene.hit_test_scroll_2d(pt, delta_x, delta_y)
+        {
             self.push_reverse_event(ReverseUiEvent {
                 event_type: ReverseEventType::ScrollDelta,
                 flags: 0,
                 aux_u32: 0,
                 node_id: scroll_id,
                 f0: max_scroll,
-                f1: delta_y,
+                f1: eff_delta,
                 f2: pt.x,
                 f3: pt.y,
             });
             return;
         }
-        if let Some(r) = self.app.layout.bounds(bench_nodes::SCROLLABLE_TEXT) {
-            if r.contains(pt) {
-                self.scroll_node(bench_nodes::SCROLLABLE_TEXT, delta_y);
-                return;
-            }
+        if self.applier_scene.is_custom_app_scene() {
+            return;
         }
-        self.scroll_node(bench_nodes::LAZY_COLUMN, delta_y);
+        if delta_y.abs() > 0.1 {
+            if let Some(r) = self.app.layout.bounds(bench_nodes::SCROLLABLE_TEXT) {
+                if r.contains(pt) {
+                    self.scroll_node(bench_nodes::SCROLLABLE_TEXT, delta_y);
+                    return;
+                }
+            }
+            self.scroll_node(bench_nodes::LAZY_COLUMN, delta_y);
+        }
+    }
+
+    /// Coordinate-based mouse wheel scroll handler.
+    pub fn on_scroll_wheel(&mut self, pt: Point, delta_y: f32) {
+        self.on_scroll_2d(pt, 0.0, delta_y);
     }
 
     /// Resizes the window/viewport and recomputes responsive layout and virtualization bounds.
@@ -5280,6 +6171,7 @@ impl IguanodonTestHarness {
         let layout_us = layout_start.elapsed_secs_f32() * 1_000_000.0;
 
         let pack_start = FrameTimer::now();
+        self.applier_scene.shader_time_sec = self.app.time_sec;
         let (gpu_instances, materialized_nodes) = if self.applier_scene.is_custom_app_scene() {
             self.applier_scene.build_gpu_instances_with_power(
                 self.app.viewport,
@@ -5291,11 +6183,24 @@ impl IguanodonTestHarness {
         };
         let sdf_pack_us = pack_start.elapsed_secs_f32() * 1_000_000.0;
 
+        if self.applier_scene.image_atlas.dirty {
+            self.vk.update_icon_atlas_rgba8(
+                self.applier_scene.image_atlas.width,
+                self.applier_scene.image_atlas.height,
+                &self.applier_scene.image_atlas.pixels_rgba8,
+            );
+            self.applier_scene.image_atlas.dirty = false;
+        }
+        let clear_col = if self.applier_scene.transparent_backdrop {
+            Color::TRANSPARENT
+        } else {
+            self.app.current_theme.colors.background
+        };
         let vk_stats_opt = self.vk.render_and_present(
             &gpu_instances,
             self.app.pointer_pos,
             self.app.time_sec,
-            self.app.current_theme.colors.background,
+            clear_col,
             width,
             height,
         );
@@ -5344,6 +6249,7 @@ impl IguanodonTestHarness {
             let layout_us = layout_start.elapsed_secs_f32() * 1_000_000.0;
 
             let pack_start = FrameTimer::now();
+            self.applier_scene.shader_time_sec = self.app.time_sec;
             let (gpu_instances, materialized_nodes) = self
                 .applier_scene
                 .build_gpu_instances_with_power(
@@ -5353,11 +6259,24 @@ impl IguanodonTestHarness {
                 );
             let sdf_pack_us = pack_start.elapsed_secs_f32() * 1_000_000.0;
 
+            if self.applier_scene.image_atlas.dirty {
+                self.vk.update_icon_atlas_rgba8(
+                    self.applier_scene.image_atlas.width,
+                    self.applier_scene.image_atlas.height,
+                    &self.applier_scene.image_atlas.pixels_rgba8,
+                );
+                self.applier_scene.image_atlas.dirty = false;
+            }
+            let clear_col = if self.applier_scene.transparent_backdrop {
+                Color::TRANSPARENT
+            } else {
+                self.app.current_theme.colors.background
+            };
             let vk_stats = self.vk.render_frame(
                 &gpu_instances,
                 self.app.pointer_pos,
                 self.app.time_sec,
-                self.app.current_theme.colors.background,
+                clear_col,
                 width,
                 height,
                 &mut self.framebuffer_rgba,
@@ -5401,6 +6320,50 @@ impl IguanodonTestHarness {
 mod tests {
     use super::*;
     use bench_nodes::*;
+
+    #[test]
+    fn test_global_monarch_overlay_emits_pose_records_before_overlay() {
+        use iguanodon_shaders::monarch::{MAX_POSES, POSE_MAGIC};
+        let mut scene = ApplierSceneGraph::new();
+        scene.insert_child(1, 0, 100, 0);
+        {
+            let n = scene.ensure_node(100, 0);
+            n.layout.width = 400.0;
+            n.layout.height = 860.0;
+            n.shader = ApplierShaderEffect {
+                shader_id: ShaderMaterialId::GlobalMonarchButterflies as u8,
+                p0: 0.9,
+                p1: 1.0,
+                p2: 0.5,
+                p3: 1.0,
+            };
+        }
+        scene.recompute_layout(400.0, 860.0);
+        let theme = ThemeDescriptor::iguanodon_default();
+        let mut total_records = 0;
+        for step in 0..40 {
+            scene.shader_time_sec = step as f32 * 1.7;
+            let (inst, _) = scene.build_gpu_instances(Rect::new(0.0, 0.0, 400.0, 860.0), &theme);
+            let (idx, overlay) = inst
+                .iter()
+                .enumerate()
+                .find(|(_, i)| {
+                    iguanodon_shaders::unpack_material_and_border(i.params[3]).0
+                        == ShaderMaterialId::GlobalMonarchButterflies as u32
+                        && i.rect[2] > 100.0
+                })
+                .expect("monarch overlay instance");
+            assert_eq!(overlay.shadow_color[1], POSE_MAGIC);
+            let n = overlay.shadow_color[0] as usize;
+            assert!(n <= MAX_POSES && n <= idx);
+            for rec in &inst[idx - n..idx] {
+                assert_eq!(rec.rect, [0.0; 4], "pose records must never rasterize");
+                assert_eq!(rec.clip_rect, [0.0; 4]);
+            }
+            total_records += n;
+        }
+        assert!(total_records > 40, "butterflies must be simulated ({total_records})");
+    }
 
     #[test]
     fn test_responsive_window_resize_reflows_layout_and_lazy_list() {

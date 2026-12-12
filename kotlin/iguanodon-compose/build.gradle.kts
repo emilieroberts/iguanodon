@@ -14,11 +14,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+import com.android.build.api.dsl.KotlinMultiplatformAndroidLibraryTarget
+import org.gradle.api.plugins.ExtensionAware
 import java.io.File
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
-    alias(libs.plugins.androidApplication) apply false
     alias(libs.plugins.composeMultiplatform)
     alias(libs.plugins.composeCompiler)
 }
@@ -28,12 +29,17 @@ val hasAndroidSdk = System.getenv("ANDROID_HOME")?.let { File(it).exists() } == 
     File(System.getProperty("user.home"), "Android/Sdk").exists()
 
 if (hasAndroidSdk) {
-    apply(plugin = "com.android.library")
+    apply(plugin = "com.android.kotlin.multiplatform.library")
 }
 
 kotlin {
     if (hasAndroidSdk) {
-        androidTarget {
+        (this as ExtensionAware).extensions.configure<KotlinMultiplatformAndroidLibraryTarget> {
+            namespace = "iguanodon.compose"
+            compileSdk {
+                version = release(37)
+            }
+            minSdk = 26
             compilerOptions {
                 jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
             }
@@ -49,7 +55,7 @@ kotlin {
     }
 
     sourceSets {
-        val commonMain by getting {
+        val commonMain = getByName("commonMain") {
             dependencies {
                 // Pure Compose Runtime ONLY — zero dependency on compose-ui, compose-foundation, or compose-material3!
                 api(compose.runtime)
@@ -57,29 +63,29 @@ kotlin {
                 api(libs.kotlinx.serialization.json)
             }
         }
-        val jvmAndAndroidMain by creating {
+        val jvmAndAndroidMain = create("jvmAndAndroidMain") {
             dependsOn(commonMain)
         }
         if (hasAndroidSdk) {
-            val androidMain by getting {
+            getByName("androidMain") {
                 dependsOn(jvmAndAndroidMain)
                 dependencies {
                     implementation(libs.kotlinx.coroutines.android)
                 }
             }
         }
-        val desktopMain by getting {
+        getByName("desktopMain") {
             dependsOn(jvmAndAndroidMain)
             dependencies {
                 implementation(libs.kotlinx.coroutines.swing)
             }
         }
-        val desktopTest by getting {
+        getByName("desktopTest") {
             dependencies {
                 implementation(kotlin("test"))
             }
         }
-        val jsMain by getting {
+        getByName("jsMain") {
             dependsOn(commonMain)
         }
     }
@@ -91,21 +97,4 @@ tasks.withType<Test>().configureEach {
         "java.library.path",
         "${rootRepo.resolve("target/release").absolutePath}:${rootRepo.resolve("target/debug").absolutePath}",
     )
-}
-
-if (hasAndroidSdk) {
-    extensions.configure<com.android.build.gradle.LibraryExtension>("android") {
-        namespace = "iguanodon.compose"
-        compileSdk = 35
-        defaultConfig {
-            minSdk = 26 // Android 8.0+ (Vulkan 1.1+ baseline)
-            ndk {
-                abiFilters += listOf("arm64-v8a", "x86_64")
-            }
-        }
-        compileOptions {
-            sourceCompatibility = JavaVersion.VERSION_17
-            targetCompatibility = JavaVersion.VERSION_17
-        }
-    }
 }

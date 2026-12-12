@@ -35,6 +35,10 @@ Unlike standard Compose Multiplatform — which pulls in `compose-ui`, `compose-
    - **Gentle Smoke** & **`Modifier.smokeBorder(...)`**
    - **Gentle Pulsing Lights**, **Reflective Glass**, **Color-Cycling Glowbar**, and **Flowing Gentle Gradient**
    - **Jello Click Wobble** & **Overspring List Scroll Physics**
+   - **Global Screen Overlays** (full-screen and touch-transparent, each with intensity, density, size & variation controls):
+     - **`Modifier.globalRaindropsShader(...)`**: 3D refractive sticky raindrops that slide down and drip off the bottom of the screen, bending the icons, text and glass beneath them
+     - **`Modifier.globalMonarchButterfliesShader(...)`**: depth-layered monarch butterflies that fly in (mostly from the left), glide, bask on the glass or on app icons, perch on icon edges, hang beneath icons from empty chrysalises, and fly off (mostly upward)
+     - **`Modifier.globalFogShader(...)`**, **`Modifier.globalRisingSmokeShader(...)`** & **`Modifier.globalCandlelightShader(...)`**
    - **Global Animation Speed Multiplier (`0.0x`–`2.5x`)**
 5. **Multi-Toolkit Porting Compatibility**: Built-in `@Composable` compatibility layers and AI porting skills for **Jetpack Compose / Compose Multiplatform (Navigation 3)**, **Qt 5 / Qt 6 (`QWidgets` & `QML`)**, and **GTK 3 / GTK 4 / Libadwaita**.
 

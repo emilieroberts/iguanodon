@@ -34,12 +34,15 @@ void main() {
     uint idx = uint(gl_VertexIndex) >> 2u;
     SdfInstance inst = u_instances.instances[idx];
 
+    uint raw_mat = uint(floor(inst.params.w + 0.001));
+    float rot_frac = inst.params.w - float(raw_mat);
+    uint rot_mode = raw_mat / 1000u;
+
     vec2 px = in_pos_uv.xy;
     if (in_pos_uv.z < -0.5) {
         // Fallback procedural quad expansion if vertex buffer is unpopulated
-        uint raw_mat = uint(inst.params.w + 0.5);
         uint mat = raw_mat % 100u;
-        uint border_fx = raw_mat / 100u;
+        uint border_fx = (raw_mat / 100u) % 10u;
 
         vec2 q_min;
         vec2 q_max;
@@ -50,11 +53,13 @@ void main() {
             q_max = min(inst.rect.xy + inst.rect.zw, c_max);
         } else {
             float halo = inst.params.y * 2.5 + inst.params.x + 3.0;
-            bool ext_halo = (border_fx == 1u || border_fx == 2u || mat == 2u || mat == 5u || mat == 7u || mat == 10u);
+            bool ext_halo = ((border_fx >= 1u && border_fx <= 6u) || mat == 2u || mat == 5u || mat == 7u || mat == 10u);
+            bool rises_up = (border_fx == 1u || border_fx == 2u || mat == 2u || mat == 7u);
             if (ext_halo) {
-                halo = max(halo, 32.0);
+                halo = max(halo, 36.0);
             }
-            q_min = inst.rect.xy - vec2(halo);
+            float top_halo = rises_up ? max(halo, 96.0) : halo;
+            q_min = vec2(inst.rect.x - halo, inst.rect.y - top_halo);
             q_max = inst.rect.xy + inst.rect.zw + vec2(halo);
 
             vec2 c_min = inst.clip_rect.xy;
@@ -65,8 +70,9 @@ void main() {
                 abs(inst.clip_rect.z - inst.rect.z) < 1.0 &&
                 abs(inst.clip_rect.w - inst.rect.w) < 1.0;
             if (clip_is_self && ext_halo) {
-                c_min -= vec2(32.0);
-                c_max += vec2(32.0);
+                c_min.x -= 36.0;
+                c_min.y -= (rises_up ? 96.0 : 36.0);
+                c_max += vec2(36.0);
             }
             q_min = max(q_min, c_min);
             q_max = min(q_max, c_max);
@@ -74,8 +80,48 @@ void main() {
         px = mix(q_min, q_max, in_pos_uv.zw);
     }
 
-    vec2 ndc = (px / max(pc.viewport, vec2(1.0))) * 2.0 - 1.0;
-    gl_Position = vec4(ndc, 0.0, 1.0);
+    if (rot_frac > 0.01 && rot_frac < 0.99) {
+        if (rot_mode == 1u) {
+            // 2D Wheel Z-Rotation around middle-bottom-center axis `(0.5 * vp_w, 1.06 * vp_h)`
+            float theta = (rot_frac - 0.50) * (3.14159265 / 0.96);
+            float ct = cos(theta);
+            float st = sin(theta);
+            vec2 vp = max(pc.viewport, vec2(1.0));
+            vec2 pivot = vec2(vp.x * 0.5, vp.y * 1.06);
+            vec2 d = px - pivot;
+            vec2 rot_px = vec2(pivot.x + d.x * ct - d.y * st, pivot.y + d.x * st + d.y * ct);
+            vec2 ndc = (rot_px / vp) * 2.0 - 1.0;
+            gl_Position = vec4(ndc, 0.0, 1.0);
+        } else {
+            float beta = (rot_frac - 0.50) * (3.14159265 / 0.96);
+            float cb = cos(beta);
+            float z_push_norm = 0.22 * sin(2.0 * abs(beta));
+            if ((2.65 + 1.0 + z_push_norm) * cb <= 1.005) {
+                // Back-facing 3D cube facet beyond perspective horizon -> cull offscreen
+                gl_Position = vec4(3.0, 3.0, 0.0, 1.0);
+            } else {
+                float vp_w = max(pc.viewport.x, 1.0);
+                float vp_h = max(pc.viewport.y, 1.0);
+                float xc = vp_w * 0.5;
+                float yc = vp_h * 0.46;
+                float r_cube = xc;
+                float d_cam = 2.65 * r_cube;
+                float sb = sin(beta);
+                float z0 = r_cube * (1.0 - cb) + z_push_norm * r_cube;
+                float u = px.x - xc;
+                float v = px.y - yc;
+                float x_cam = u * cb + r_cube * sb;
+                float w_clip = max(1.0 + (z0 + u * sb) / d_cam, 0.15);
+                float sx_w = xc * w_clip + x_cam;
+                float sy_w = yc * w_clip + v;
+                vec2 ndc_w = (vec2(sx_w, sy_w) / vec2(vp_w, vp_h)) * 2.0 - vec2(w_clip);
+                gl_Position = vec4(ndc_w, 0.0, w_clip);
+            }
+        }
+    } else {
+        vec2 ndc = (px / max(pc.viewport, vec2(1.0))) * 2.0 - 1.0;
+        gl_Position = vec4(ndc, 0.0, 1.0);
+    }
     v_px = px;
     v_inst_idx = idx;
 }

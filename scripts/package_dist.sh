@@ -89,6 +89,8 @@ fi
 ANDROID_SO="${ROOT_DIR}/target/aarch64-linux-android/release/libiguanodon_ffi.so"
 if [[ -f "${ANDROID_SO}" ]]; then
     cp "${ANDROID_SO}" "${DIST_DIR}/native/android-arm64-v8a/libiguanodon_ffi.so"
+    mkdir -p "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/arm64-v8a"
+    cp "${ANDROID_SO}" "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/arm64-v8a/libiguanodon_ffi.so"
     mkdir -p "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/arm64-v8a"
     cp "${ANDROID_SO}" "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/arm64-v8a/libiguanodon_ffi.so" 2>/dev/null || true
     echo "[+] Included Android arm64-v8a libiguanodon_ffi.so"
@@ -97,6 +99,8 @@ ANDROID_X64_SO="${ROOT_DIR}/target/x86_64-linux-android/release/libiguanodon_ffi
 if [[ -f "${ANDROID_X64_SO}" ]]; then
     mkdir -p "${DIST_DIR}/native/android-x86_64"
     cp "${ANDROID_X64_SO}" "${DIST_DIR}/native/android-x86_64/libiguanodon_ffi.so"
+    mkdir -p "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/x86_64"
+    cp "${ANDROID_X64_SO}" "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/x86_64/libiguanodon_ffi.so"
     mkdir -p "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/x86_64"
     cp "${ANDROID_X64_SO}" "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/x86_64/libiguanodon_ffi.so" 2>/dev/null || true
     echo "[+] Included Android x86_64 libiguanodon_ffi.so"
@@ -279,7 +283,7 @@ if [[ ! -w "${HOME}/.android" ]]; then
     export ANDROID_USER_HOME="/tmp/iguanodon-android-home"
 fi
 if [[ -d "${ANDROID_HOME:-}" || -d "${ANDROID_SDK_ROOT:-}" || -d "${HOME}/Android/Sdk" ]]; then
-    ./gradlew :iguanodon-compose:desktopJar :iguanodon-compose:assembleRelease --offline --no-daemon
+    ./gradlew :iguanodon-compose:desktopJar :iguanodon-compose:assembleAndroidMain --offline --no-daemon
 else
     ./gradlew :iguanodon-compose:desktopJar --offline --no-daemon
 fi
@@ -312,10 +316,15 @@ WORK_AAR="${ROOT_DIR}/target/dist-aar-work"
 rm -rf "${WORK_AAR}"
 mkdir -p "${WORK_AAR}/aar_root/jni/arm64-v8a"
 
-if [[ -f "${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose-release.aar" ]]; then
+# `assembleAndroidMain` (KMP Android library) emits `iguanodon-compose.aar`; older AGP setups emit `-release.aar`.
+GRADLE_AAR="${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose.aar"
+if [[ ! -f "${GRADLE_AAR}" ]]; then
+    GRADLE_AAR="${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose-release.aar"
+fi
+if [[ -f "${GRADLE_AAR}" ]]; then
     python3 -c "
 import zipfile
-with zipfile.ZipFile('${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose-release.aar', 'r') as z:
+with zipfile.ZipFile('${GRADLE_AAR}', 'r') as z:
     z.extractall('${WORK_AAR}/aar_root')
 "
 else

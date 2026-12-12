@@ -119,8 +119,22 @@ actual object IguanodonNativeBridge {
         wasm?.iguanodon_pointer_up(handle.toInt(), x, y)
     }
 
+    actual fun pointerCancel(handle: Long) {
+        if (wasm?.iguanodon_pointer_cancel != undefined) {
+            wasm?.iguanodon_pointer_cancel(handle.toInt())
+        }
+    }
+
     actual fun scroll(handle: Long, x: Float, y: Float, deltaY: Float) {
         wasm?.iguanodon_scroll_wheel(handle.toInt(), x, y, deltaY)
+    }
+
+    actual fun scroll2D(handle: Long, x: Float, y: Float, deltaX: Float, deltaY: Float) {
+        if (wasm?.iguanodon_scroll_2d != undefined) {
+            wasm?.iguanodon_scroll_2d(handle.toInt(), x, y, deltaX, deltaY)
+        } else {
+            wasm?.iguanodon_scroll_wheel(handle.toInt(), x, y, deltaY)
+        }
     }
 
     actual fun keyChar(handle: Long, codepoint: Int) {
@@ -137,6 +151,8 @@ actual object IguanodonNativeBridge {
         val ex = wasm ?: return 0f
         return (ex.iguanodon_render_frame_rgba(handle.toInt(), dtSec, width, height, 0) as Number).toFloat()
     }
+
+    actual fun waitIdle(handle: Long) {}
 
     actual fun renderFrameByteArray(
         handle: Long,

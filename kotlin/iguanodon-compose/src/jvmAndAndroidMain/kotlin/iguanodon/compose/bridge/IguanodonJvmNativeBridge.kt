@@ -70,6 +70,8 @@ actual object IguanodonNativeBridge {
         val localCandidates = buildList {
             add(File("lib", localFileName))
             add(File(localFileName))
+            add(File("../Iguanodon/target/release", localFileName))
+            add(File("../../Iguanodon/target/release", localFileName))
             if (jarDir != null) {
                 add(File(jarDir, localFileName))
                 add(File(jarDir, "lib/$localFileName"))
@@ -142,7 +144,13 @@ actual object IguanodonNativeBridge {
     external fun nativePointerUp(handle: Long, x: Float, y: Float)
 
     @JvmStatic
+    external fun nativePointerCancel(handle: Long)
+
+    @JvmStatic
     external fun nativeScroll(handle: Long, x: Float, y: Float, deltaY: Float)
+
+    @JvmStatic
+    external fun nativeScroll2D(handle: Long, x: Float, y: Float, deltaX: Float, deltaY: Float)
 
     @JvmStatic
     external fun nativeKeyChar(handle: Long, codepoint: Int)
@@ -157,6 +165,9 @@ actual object IguanodonNativeBridge {
         width: Int,
         height: Int,
     ): Boolean
+
+    @JvmStatic
+    external fun nativeWaitIdle(handle: Long)
 
     @JvmStatic
     external fun nativeRenderAndPresent(
@@ -184,24 +195,63 @@ actual object IguanodonNativeBridge {
         directRgbaPtr: Long,
     ): Float
 
+    @Synchronized
     actual fun createEngine(width: Float, height: Float): Long = nativeCreate(width, height)
+
+    @Synchronized
     actual fun destroyEngine(handle: Long) = nativeDestroy(handle)
+
+    @Synchronized
     actual fun resizeEngine(handle: Long, width: Float, height: Float) = nativeResize(handle, width, height)
+
+    @Synchronized
     actual fun setSafeInsets(handle: Long, left: Float, top: Float, right: Float, bottom: Float) =
         nativeSetSafeInsets(handle, left, top, right, bottom)
+
+    @Synchronized
     actual fun flushCommands(handle: Long, batch: ByteArray): Int = nativeFlushCommands(handle, batch)
+
+    @Synchronized
     actual fun pollEvents(handle: Long, outBuffer: ByteArray): Int = nativePollEvents(handle, outBuffer)
+
+    @Synchronized
     actual fun pointerMove(handle: Long, x: Float, y: Float) = nativePointerMove(handle, x, y)
+
+    @Synchronized
     actual fun pointerDown(handle: Long, x: Float, y: Float, isRightOrLongPress: Byte) =
         nativePointerDown(handle, x, y, isRightOrLongPress)
+
+    @Synchronized
     actual fun pointerUp(handle: Long, x: Float, y: Float) = nativePointerUp(handle, x, y)
+
+    @Synchronized
+    actual fun pointerCancel(handle: Long) = nativePointerCancel(handle)
+
+    @Synchronized
     actual fun scroll(handle: Long, x: Float, y: Float, deltaY: Float) = nativeScroll(handle, x, y, deltaY)
+
+    @Synchronized
+    actual fun scroll2D(handle: Long, x: Float, y: Float, deltaX: Float, deltaY: Float) =
+        nativeScroll2D(handle, x, y, deltaX, deltaY)
+
+    @Synchronized
     actual fun keyChar(handle: Long, codepoint: Int) = nativeKeyChar(handle, codepoint)
+
+    @Synchronized
     actual fun backspace(handle: Long) = nativeBackspace(handle)
+
+    @Synchronized
     actual fun setAndroidSurface(handle: Long, surface: Any?, width: Int, height: Int): Boolean =
         nativeSetAndroidSurface(handle, surface, width, height)
+
+    @Synchronized
     actual fun renderAndPresent(handle: Long, dtSec: Float, width: Int, height: Int): Float =
         nativeRenderAndPresent(handle, dtSec, width, height)
+
+    @Synchronized
+    actual fun waitIdle(handle: Long) = nativeWaitIdle(handle)
+
+    @Synchronized
     actual fun renderFrameByteArray(
         handle: Long,
         dtSec: Float,

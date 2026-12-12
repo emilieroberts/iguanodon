@@ -1244,6 +1244,7 @@ pub struct VulkanRenderer {
     showcase_gpu_tex: GpuAllocatedTexture,
     glyph_atlas_gpu_tex: GpuAllocatedTexture,
     noise_lut_gpu_tex: GpuAllocatedTexture,
+    icon_atlas_gpu_tex: GpuAllocatedTexture,
     instance_buffer: VkBuffer,
     instance_memory: VkDeviceMemory,
     instance_buffer_capacity: usize,
@@ -1283,6 +1284,7 @@ pub struct VulkanRenderer {
     pub device_name: String,
     pub hardware_active: bool,
     pub portability_subset_ready: bool,
+    pub translucent_swapchain: bool,
     pub textures: Vec<GpuImageTexture>,
 }
 
@@ -1320,6 +1322,7 @@ impl VulkanRenderer {
             showcase_gpu_tex: GpuAllocatedTexture::default(),
             glyph_atlas_gpu_tex: GpuAllocatedTexture::default(),
             noise_lut_gpu_tex: GpuAllocatedTexture::default(),
+            icon_atlas_gpu_tex: GpuAllocatedTexture::default(),
             instance_buffer: 0,
             instance_memory: 0,
             instance_buffer_capacity: 0,
@@ -1357,6 +1360,7 @@ impl VulkanRenderer {
             device_name: "Software Vulkan Fallback".to_string(),
             hardware_active: false,
             portability_subset_ready: true,
+            translucent_swapchain: false,
             textures: Vec::new(),
         }
     }
@@ -2263,8 +2267,21 @@ impl VulkanRenderer {
             &noise_rgba,
             true,
         );
+        // 4. Initial 64x64 RGBA8 Dynamic Icon Atlas texture (upgraded on demand up to 2048x2048)
+        let initial_icon_atlas = vec![0_u8; 64 * 64 * 4];
+        let icon_atlas_gpu_tex = Self::upload_gpu_texture_rgba8(
+            &fns,
+            phys,
+            device,
+            queue,
+            command_buffer,
+            64,
+            64,
+            &initial_icon_atlas,
+            false,
+        );
 
-        // Create VkDescriptorSetLayout (binding 0 = SSBO, bindings 1..3 = combined image samplers)
+        // Create VkDescriptorSetLayout (binding 0 = SSBO, bindings 1..4 = combined image samplers)
         let bindings = [
             VkDescriptorSetLayoutBinding {
                 binding: 0,
@@ -2294,12 +2311,19 @@ impl VulkanRenderer {
                 stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
                 p_immutable_samplers: ptr::null(),
             },
+            VkDescriptorSetLayoutBinding {
+                binding: 4,
+                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
         ];
         let dsl_info = VkDescriptorSetLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            binding_count: 4,
+            binding_count: 5,
             p_bindings: bindings.as_ptr(),
         };
         let mut descriptor_set_layout: VkDescriptorSetLayout = 0;
@@ -2317,7 +2341,7 @@ impl VulkanRenderer {
             },
             VkDescriptorPoolSize {
                 type_: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 6,
+                descriptor_count: 8,
             },
         ];
         let dp_info = VkDescriptorPoolCreateInfo {
@@ -2361,6 +2385,11 @@ impl VulkanRenderer {
             let img_noise = VkDescriptorImageInfo {
                 sampler: noise_lut_gpu_tex.sampler,
                 image_view: noise_lut_gpu_tex.view,
+                image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            let img_icon_atlas = VkDescriptorImageInfo {
+                sampler: icon_atlas_gpu_tex.sampler,
+                image_view: icon_atlas_gpu_tex.view,
                 image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             };
             let writes = [
@@ -2412,8 +2441,20 @@ impl VulkanRenderer {
                     p_buffer_info: ptr::null(),
                     p_texel_buffer_view: ptr::null(),
                 },
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: descriptor_set,
+                    dst_binding: 4,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    p_image_info: &img_icon_atlas,
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: ptr::null(),
+                },
             ];
-            (fns.vkUpdateDescriptorSets)(device, 4, writes.as_ptr(), 0, ptr::null());
+            (fns.vkUpdateDescriptorSets)(device, 5, writes.as_ptr(), 0, ptr::null());
         }
 
         // Create VkPipelineLayout with 32-byte push constants
@@ -2483,6 +2524,7 @@ impl VulkanRenderer {
             showcase_gpu_tex,
             glyph_atlas_gpu_tex,
             noise_lut_gpu_tex,
+            icon_atlas_gpu_tex,
             instance_buffer,
             instance_memory,
             instance_buffer_capacity: buffer_cap_bytes,
@@ -2520,8 +2562,86 @@ impl VulkanRenderer {
             device_name,
             hardware_active: true,
             portability_subset_ready: true,
+            translucent_swapchain: false,
             textures: vec![showcase_cpu],
         })
+    }
+
+    /// Uploads a fresh RGBA8 `DynamicImageAtlas` sheet into `binding = 4` (`u_icon_atlas`).
+    pub fn update_icon_atlas_rgba8(&mut self, width: u32, height: u32, pixels_rgba8: &[u8]) {
+        if width == 0 || height == 0 || pixels_rgba8.len() < (width as usize * height as usize * 4)
+        {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(fns) = &self.fns {
+            if self.hardware_active && !self.device.is_null() {
+                unsafe {
+                    let _ = (fns.vkDeviceWaitIdle)(self.device);
+                    let new_gpu_tex = Self::upload_gpu_texture_rgba8(
+                        fns,
+                        self.phys_device,
+                        self.device,
+                        self.queue,
+                        self.command_buffer,
+                        width,
+                        height,
+                        pixels_rgba8,
+                        false,
+                    );
+                    if new_gpu_tex.image != 0 && new_gpu_tex.view != 0 {
+                        self.icon_atlas_gpu_tex.destroy(fns, self.device);
+                        self.icon_atlas_gpu_tex = new_gpu_tex;
+                        let img_desc = VkDescriptorImageInfo {
+                            sampler: self.icon_atlas_gpu_tex.sampler,
+                            image_view: self.icon_atlas_gpu_tex.view,
+                            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        };
+                        let write = VkWriteDescriptorSet {
+                            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            p_next: ptr::null(),
+                            dst_set: self.descriptor_set,
+                            dst_binding: 4,
+                            dst_array_element: 0,
+                            descriptor_count: 1,
+                            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                            p_image_info: &img_desc,
+                            p_buffer_info: ptr::null(),
+                            p_texel_buffer_view: ptr::null(),
+                        };
+                        (fns.vkUpdateDescriptorSets)(self.device, 1, &write, 0, ptr::null());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Toggles premultiplied/translucent swapchain compositing (`VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR`
+    /// or `INHERIT`) so Android `SurfaceFlinger` composites translucent Vulkan glass over the system wallpaper.
+    pub fn set_translucent_swapchain(&mut self, translucent: bool) {
+        if self.translucent_swapchain == translucent {
+            return;
+        }
+        self.translucent_swapchain = translucent;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.surface != 0 && self.swapchain_extent.0 > 0 && self.swapchain_extent.1 > 0 {
+            let (w, h) = self.swapchain_extent;
+            unsafe {
+                let _ = self.recreate_swapchain(w, h);
+            }
+        }
+    }
+
+    /// Parks the Vulkan queue & device completely idle for zero-power screen-off sleep.
+    pub fn wait_idle(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(fns) = &self.fns {
+            if self.hardware_active && !self.device.is_null() {
+                unsafe {
+                    let _ = (fns.vkDeviceWaitIdle)(self.device);
+                }
+            }
+        }
     }
 
     pub fn compiled_shader_module_count(&self) -> usize {
@@ -2821,9 +2941,16 @@ impl VulkanRenderer {
             img_count = caps.max_image_count;
         }
 
-        // Pick a valid compositeAlpha bit supported by Android/X11 (OPAQUE = 1, INHERIT = 8)
+        // Pick a valid compositeAlpha bit supported by Android/X11:
+        // When `translucent_swapchain` is enabled (e.g. Android Launcher over system wallpaper),
+        // prefer PRE_MULTIPLIED (2) -> INHERIT (8) -> POST_MULTIPLIED (4) -> OPAQUE (1).
+        let alpha_order = if self.translucent_swapchain {
+            [2_u32, 8, 4, 1]
+        } else {
+            [1_u32, 8, 2, 4]
+        };
         let mut composite_alpha = 1_u32;
-        for bit in [1_u32, 8, 2, 4] {
+        for bit in alpha_order {
             if (caps.supported_composite_alpha & bit) != 0 {
                 composite_alpha = bit;
                 break;
@@ -2953,9 +3080,9 @@ impl VulkanRenderer {
 
     #[inline]
     fn compute_instance_quad_bounds(inst: &SdfPrimitiveInstance) -> ([f32; 2], [f32; 2]) {
-        let raw_mat = (inst.params[3] + 0.5) as u32;
+        let raw_mat = (inst.params[3] + 0.001).floor() as u32;
         let mat = raw_mat % 100;
-        let border_fx = raw_mat / 100;
+        let border_fx = (raw_mat / 100) % 10;
         if mat == 14 {
             let c_min_x = inst.clip_rect[0];
             let c_min_y = inst.clip_rect[1];
@@ -2968,17 +3095,18 @@ impl VulkanRenderer {
             ([q_min_x, q_min_y], [q_max_x, q_max_y])
         } else {
             let mut halo = inst.params[1] * 2.5 + inst.params[0] + 3.0;
-            let ext_halo = border_fx == 1
-                || border_fx == 2
+            let ext_halo = (1..=6).contains(&border_fx)
                 || mat == 2
                 || mat == 5
                 || mat == 7
                 || mat == 10;
+            let rises_up = border_fx == 1 || border_fx == 2 || mat == 2 || mat == 7;
             if ext_halo {
-                halo = halo.max(32.0);
+                halo = halo.max(36.0);
             }
+            let top_halo = if rises_up { halo.max(96.0) } else { halo };
             let q_min_x = inst.rect[0] - halo;
-            let q_min_y = inst.rect[1] - halo;
+            let q_min_y = inst.rect[1] - top_halo;
             let q_max_x = inst.rect[0] + inst.rect[2] + halo;
             let q_max_y = inst.rect[1] + inst.rect[3] + halo;
 
@@ -2991,10 +3119,10 @@ impl VulkanRenderer {
                 && (inst.clip_rect[2] - inst.rect[2]).abs() < 1.0
                 && (inst.clip_rect[3] - inst.rect[3]).abs() < 1.0;
             if clip_is_self && ext_halo {
-                c_min_x -= 32.0;
-                c_min_y -= 32.0;
-                c_max_x += 32.0;
-                c_max_y += 32.0;
+                c_min_x -= 36.0;
+                c_min_y -= if rises_up { 96.0 } else { 36.0 };
+                c_max_x += 36.0;
+                c_max_y += 36.0;
             }
             (
                 [q_min_x.max(c_min_x), q_min_y.max(c_min_y)],
@@ -3094,14 +3222,14 @@ impl VulkanRenderer {
         let mut idx = 0_usize;
         let count = draw_instances as usize;
         while idx < count {
-            let raw_mat = (instances[idx].params[3] + 0.5) as u32;
+            let raw_mat = (instances[idx].params[3] + 0.001).floor() as u32;
             let mat = raw_mat % 100;
             if mat == 14 {
                 // Group contiguous glyph quads (a single text label) into one vkCmdDrawIndexed mesh draw
                 let start = idx;
                 idx += 1;
                 while idx < count {
-                    let next_mat = ((instances[idx].params[3] + 0.5) as u32) % 100;
+                    let next_mat = ((instances[idx].params[3] + 0.001).floor() as u32) % 100;
                     if next_mat != 14 {
                         break;
                     }
@@ -3196,9 +3324,10 @@ impl VulkanRenderer {
                 );
             }
 
+            let ca = clear_color.a.clamp(0.0, 1.0);
             let clear_val = VkClearValue {
                 color: VkClearColorValue {
-                    float32: [clear_color.r, clear_color.g, clear_color.b, 1.0],
+                    float32: [clear_color.r * ca, clear_color.g * ca, clear_color.b * ca, ca],
                 },
             };
             let rp_begin = VkRenderPassBeginInfo {
@@ -3571,9 +3700,10 @@ impl VulkanRenderer {
                                 );
                             }
 
+                            let ca = clear_color.a.clamp(0.0, 1.0);
                             let clear_val = VkClearValue {
                                 color: VkClearColorValue {
-                                    float32: [clear_color.r, clear_color.g, clear_color.b, 1.0],
+                                    float32: [clear_color.r * ca, clear_color.g * ca, clear_color.b * ca, ca],
                                 },
                             };
                             let rp_begin = VkRenderPassBeginInfo {
@@ -3922,6 +4052,8 @@ impl VulkanRenderer {
         #[derive(Clone, Copy)]
         struct PreparedInstance<'a> {
             inst: &'a SdfPrimitiveInstance,
+            rot_y: f32,
+            rot_z: f32,
             min_x: u32,
             max_x: u32,
             min_y: u32,
@@ -3939,8 +4071,11 @@ impl VulkanRenderer {
         let prepared: Vec<PreparedInstance<'_>> = instances
             .iter()
             .filter_map(|inst| {
-                let (mat, border_eff) =
-                    iguanodon_shaders::unpack_material_and_border(inst.params[3]);
+                let (mat, border_eff, rot_y, rot_z) =
+                    iguanodon_shaders::unpack_material_border_and_rot(inst.params[3]);
+                if rot_y.abs() >= 0.0005 && !iguanodon_shaders::is_cube_3d_front_facing(rot_y) {
+                    return None;
+                }
                 // When `jellyfish_field` is already filling the full-screen backdrop via the
                 // fast 16x16 fixed-point LUT, skip a redundant full-viewport ElectricJellyfish
                 // backdrop instance (needed only by the hardware Vulkan fragment shader).
@@ -3964,24 +4099,103 @@ impl VulkanRenderer {
                     || mat == iguanodon_shaders::ShaderMaterialId::GentleSmoke as u32;
                 let has_ext_halo = has_fire_border
                     || has_smoke
+                    || border_eff == iguanodon_shaders::BorderShaderEffect::PrismaticAuraBorder
+                    || border_eff == iguanodon_shaders::BorderShaderEffect::CandlelightRimBorder
+                    || border_eff == iguanodon_shaders::BorderShaderEffect::FrostCrystalBorder
                     || mat == iguanodon_shaders::ShaderMaterialId::ColorCyclingGlowbar as u32;
                 let margin = if has_smoke {
-                    30.0_f32.max(inst.params[1] * 2.2)
+                    36.0_f32.max(inst.params[1] * 2.2)
                 } else if has_ext_halo {
-                    18.0_f32.max(inst.params[1] * 2.0)
+                    24.0_f32.max(inst.params[1] * 2.0)
                 } else {
                     inst.params[1] * 2.0 + 2.0
                 };
-                let x0 = (inst.rect[0] - margin).max(inst.clip_rect[0]).max(0.0).floor() as u32;
-                let y0 = (inst.rect[1] - margin).max(inst.clip_rect[1]).max(0.0).floor() as u32;
-                let x1 = (inst.rect[0] + inst.rect[2] + margin)
-                    .min(inst.clip_rect[0] + inst.clip_rect[2])
-                    .min(width as f32)
-                    .ceil() as u32;
-                let y1 = (inst.rect[1] + inst.rect[3] + margin)
-                    .min(inst.clip_rect[1] + inst.clip_rect[3])
-                    .min(height as f32)
-                    .ceil() as u32;
+                let top_margin = if has_smoke || has_fire_border {
+                    margin.max(96.0)
+                } else {
+                    margin
+                };
+                let clip_is_self = (inst.clip_rect[0] - inst.rect[0]).abs() < 1.0
+                    && (inst.clip_rect[1] - inst.rect[1]).abs() < 1.0
+                    && (inst.clip_rect[2] - inst.rect[2]).abs() < 1.0
+                    && (inst.clip_rect[3] - inst.rect[3]).abs() < 1.0;
+                let clip_x0 = if clip_is_self && has_ext_halo { inst.clip_rect[0] - 36.0 } else { inst.clip_rect[0] };
+                let clip_y0 = if clip_is_self && (has_smoke || has_fire_border) {
+                    inst.clip_rect[1] - 96.0
+                } else if clip_is_self && has_ext_halo {
+                    inst.clip_rect[1] - 36.0
+                } else {
+                    inst.clip_rect[1]
+                };
+                let clip_x1 = if clip_is_self && has_ext_halo {
+                    inst.clip_rect[0] + inst.clip_rect[2] + 36.0
+                } else {
+                    inst.clip_rect[0] + inst.clip_rect[2]
+                };
+                let clip_y1 = if clip_is_self && has_ext_halo {
+                    inst.clip_rect[1] + inst.clip_rect[3] + 36.0
+                } else {
+                    inst.clip_rect[1] + inst.clip_rect[3]
+                };
+                let lx0 = (inst.rect[0] - margin).max(clip_x0);
+                let ly0 = (inst.rect[1] - top_margin).max(clip_y0);
+                let lx1 = (inst.rect[0] + inst.rect[2] + margin).min(clip_x1);
+                let ly1 = (inst.rect[1] + inst.rect[3] + margin).min(clip_y1);
+                if lx0 >= lx1 || ly0 >= ly1 {
+                    return None;
+                }
+                let (x0, y0, x1, y1) = if rot_z.abs() >= 0.0005 {
+                    let vp_w = width as f32;
+                    let vp_h = height as f32;
+                    let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)];
+                    let mut sx_min = f32::INFINITY;
+                    let mut sy_min = f32::INFINITY;
+                    let mut sx_max = f32::NEG_INFINITY;
+                    let mut sy_max = f32::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        let (sx, sy) =
+                            iguanodon_shaders::project_wheel_2d_point(cx, cy, vp_w, vp_h, rot_z);
+                        sx_min = sx_min.min(sx);
+                        sy_min = sy_min.min(sy);
+                        sx_max = sx_max.max(sx);
+                        sy_max = sy_max.max(sy);
+                    }
+                    (
+                        sx_min.max(0.0).floor() as u32,
+                        sy_min.max(0.0).floor() as u32,
+                        sx_max.min(vp_w).max(0.0).ceil() as u32,
+                        sy_max.min(vp_h).max(0.0).ceil() as u32,
+                    )
+                } else if rot_y.abs() >= 0.0005 {
+                    let vp_w = width as f32;
+                    let vp_h = height as f32;
+                    let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)];
+                    let mut sx_min = f32::INFINITY;
+                    let mut sy_min = f32::INFINITY;
+                    let mut sx_max = f32::NEG_INFINITY;
+                    let mut sy_max = f32::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        let (sx, sy, _) =
+                            iguanodon_shaders::project_cube_3d_point(cx, cy, vp_w, vp_h, rot_y);
+                        sx_min = sx_min.min(sx);
+                        sy_min = sy_min.min(sy);
+                        sx_max = sx_max.max(sx);
+                        sy_max = sy_max.max(sy);
+                    }
+                    (
+                        sx_min.max(0.0).floor() as u32,
+                        sy_min.max(0.0).floor() as u32,
+                        sx_max.min(vp_w).max(0.0).ceil() as u32,
+                        sy_max.min(vp_h).max(0.0).ceil() as u32,
+                    )
+                } else {
+                    (
+                        lx0.max(0.0).floor() as u32,
+                        ly0.max(0.0).floor() as u32,
+                        lx1.min(width as f32).max(0.0).ceil() as u32,
+                        ly1.min(height as f32).max(0.0).ceil() as u32,
+                    )
+                };
                 if x0 >= x1 || y0 >= y1 {
                     return None;
                 }
@@ -4008,7 +4222,9 @@ impl VulkanRenderer {
                     .max(0.0)
                     .floor() as u32;
 
-                let can_span_fill_interior = (mat
+                let can_span_fill_interior = rot_y.abs() < 0.0005
+                    && rot_z.abs() < 0.0005
+                    && (mat
                     == iguanodon_shaders::ShaderMaterialId::StandardSdf as u32
                     || mat == iguanodon_shaders::ShaderMaterialId::ObsidianNeonPulse as u32
                     || mat == iguanodon_shaders::ShaderMaterialId::TexturedImage as u32
@@ -4019,6 +4235,8 @@ impl VulkanRenderer {
 
                 Some(PreparedInstance {
                     inst,
+                    rot_y,
+                    rot_z,
                     min_x: x0,
                     max_x: x1,
                     min_y: y0,
@@ -4072,6 +4290,75 @@ impl VulkanRenderer {
                     }
                     let inst = p.inst;
                     let (mat, _) = iguanodon_shaders::unpack_material_and_border(inst.params[3]);
+
+                    if p.rot_z.abs() >= 0.0005 {
+                        if mat == iguanodon_shaders::ShaderMaterialId::GlyphAtlas as u32
+                            || mat == iguanodon_shaders::ShaderMaterialId::IconAtlas as u32
+                        {
+                            continue;
+                        }
+                        let vp_w = width as f32;
+                        let vp_h = height as f32;
+                        for x in p.min_x..p.max_x {
+                            let (lx, ly) = iguanodon_shaders::unproject_wheel_2d_point(
+                                x as f32 + 0.5,
+                                py,
+                                vp_w,
+                                vp_h,
+                                p.rot_z,
+                            );
+                            let idx = (x as usize) * 4;
+                            let bg = Color::rgba(
+                                row[idx] as f32 * (1.0 / 255.0),
+                                row[idx + 1] as f32 * (1.0 / 255.0),
+                                row[idx + 2] as f32 * (1.0 / 255.0),
+                                1.0,
+                            );
+                            let c = evaluate_sdf_instance_pixel(
+                                inst, lx, ly, pointer, time_sec, bg,
+                            );
+                            row[idx] = (c.r.clamp(0.0, 1.0) * 255.0) as u8;
+                            row[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0) as u8;
+                            row[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0) as u8;
+                            row[idx + 3] = 255;
+                        }
+                        continue;
+                    }
+
+                    if p.rot_y.abs() >= 0.0005 {
+                        if mat == iguanodon_shaders::ShaderMaterialId::GlyphAtlas as u32
+                            || mat == iguanodon_shaders::ShaderMaterialId::IconAtlas as u32
+                        {
+                            continue;
+                        }
+                        let vp_w = width as f32;
+                        let vp_h = height as f32;
+                        for x in p.min_x..p.max_x {
+                            if let Some((lx, ly)) = iguanodon_shaders::unproject_cube_3d_point(
+                                x as f32 + 0.5,
+                                py,
+                                vp_w,
+                                vp_h,
+                                p.rot_y,
+                            ) {
+                                let idx = (x as usize) * 4;
+                                let bg = Color::rgba(
+                                    row[idx] as f32 * (1.0 / 255.0),
+                                    row[idx + 1] as f32 * (1.0 / 255.0),
+                                    row[idx + 2] as f32 * (1.0 / 255.0),
+                                    1.0,
+                                );
+                                let c = evaluate_sdf_instance_pixel(
+                                    inst, lx, ly, pointer, time_sec, bg,
+                                );
+                                row[idx] = (c.r.clamp(0.0, 1.0) * 255.0) as u8;
+                                row[idx + 1] = (c.g.clamp(0.0, 1.0) * 255.0) as u8;
+                                row[idx + 2] = (c.b.clamp(0.0, 1.0) * 255.0) as u8;
+                                row[idx + 3] = 255;
+                            }
+                        }
+                        continue;
+                    }
 
                     let in_y_interior = y >= p.border_min_y && y < p.border_max_y;
                     let in_y_midsection = y >= p.mid_min_y && y < p.mid_max_y;
@@ -4624,6 +4911,7 @@ impl Drop for VulkanRenderer {
                     self.showcase_gpu_tex.destroy(fns, self.device);
                     self.glyph_atlas_gpu_tex.destroy(fns, self.device);
                     self.noise_lut_gpu_tex.destroy(fns, self.device);
+                    self.icon_atlas_gpu_tex.destroy(fns, self.device);
 
                     // Destroy descriptors & pipeline layout
                     if self.descriptor_pool != 0 {

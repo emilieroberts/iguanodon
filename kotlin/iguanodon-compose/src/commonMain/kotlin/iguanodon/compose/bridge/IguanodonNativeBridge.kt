@@ -47,11 +47,14 @@ expect object IguanodonNativeBridge {
     fun pointerMove(handle: Long, x: Float, y: Float)
     fun pointerDown(handle: Long, x: Float, y: Float, isRightOrLongPress: Byte)
     fun pointerUp(handle: Long, x: Float, y: Float)
+    fun pointerCancel(handle: Long)
     fun scroll(handle: Long, x: Float, y: Float, deltaY: Float)
+    fun scroll2D(handle: Long, x: Float, y: Float, deltaX: Float, deltaY: Float)
     fun keyChar(handle: Long, codepoint: Int)
     fun backspace(handle: Long)
     fun setAndroidSurface(handle: Long, surface: Any?, width: Int, height: Int): Boolean
     fun renderAndPresent(handle: Long, dtSec: Float, width: Int, height: Int): Float
+    fun waitIdle(handle: Long)
     fun renderFrameByteArray(
         handle: Long,
         dtSec: Float,
@@ -106,6 +109,60 @@ class IguanodonSession(
     var onPowerModeChanged: ((IguanodonPowerMode) -> Unit)? = null
     var onFrameRateLimitChanged: ((IguanodonFrameRateLimit) -> Unit)? = null
     var onRendererBackendChanged: ((IguanodonRendererBackend) -> Unit)? = null
+    var onTextInputFocusChanged: ((focused: Boolean) -> Unit)? = null
+    var focusedTextFieldNodeId: Long = 0L
+        private set
+
+    fun focusTextField(nodeId: Long) {
+        val node = nodeRegistry[nodeId] ?: return
+        if (node.onTextChange != null) {
+            focusedTextFieldNodeId = nodeId
+            onTextInputFocusChanged?.invoke(true)
+        }
+    }
+
+    fun clearTextFieldFocus() {
+        if (focusedTextFieldNodeId != 0L) {
+            focusedTextFieldNodeId = 0L
+            onTextInputFocusChanged?.invoke(false)
+        }
+    }
+
+    fun resolveActiveTextFieldNode(preferredId: Long = 0L): IguanodonNode? {
+        if (preferredId != 0L) {
+            nodeRegistry[preferredId]?.takeIf { it.onTextChange != null }?.let { return it }
+        }
+        if (focusedTextFieldNodeId != 0L) {
+            nodeRegistry[focusedTextFieldNodeId]?.takeIf { it.onTextChange != null }?.let { return it }
+        }
+        return nodeRegistry.values.lastOrNull { it.onTextChange != null }
+    }
+
+    /**
+     * Applies an Android IME (`InputConnection.commitText` / `setComposingText` / `deleteSurroundingText`)
+     * edit directly to the active [IguanodonNode] `TextField` at 120Hz.
+     */
+    fun applyImeTextEdit(deleteBeforeCount: Int, insertText: String): Boolean {
+        val node = resolveActiveTextFieldNode() ?: return false
+        focusedTextFieldNodeId = node.nodeId
+        var cur = node.textValue
+        if (deleteBeforeCount > 0 && cur.isNotEmpty()) {
+            cur = cur.dropLast(deleteBeforeCount.coerceAtMost(cur.length))
+        }
+        if (insertText.isNotEmpty()) {
+            val clean = buildString(insertText.length) {
+                for (ch in insertText) {
+                    if (ch.code in 32..126) append(ch)
+                }
+            }
+            cur += clean
+        }
+        if (cur != node.textValue) {
+            node.textValue = cur
+            node.onTextChange?.invoke(cur)
+        }
+        return true
+    }
 
     val isPortrait: Boolean
         get() = viewportWidth < viewportHeight
@@ -130,6 +187,10 @@ class IguanodonSession(
 
     fun unregisterSubtree(node: IguanodonNode) {
         nodeRegistry.remove(node.nodeId)
+        if (focusedTextFieldNodeId == node.nodeId) {
+            focusedTextFieldNodeId = 0L
+            onTextInputFocusChanged?.invoke(false)
+        }
         for (c in node.children) {
             unregisterSubtree(c)
         }
@@ -144,13 +205,14 @@ class IguanodonSession(
         gapDp: Float = 0f,
     ) {
         node.modifierChain = modifier
-        node.onClick = modifier.onClick ?: node.onClick
-        node.onLongClick = modifier.onLongClick ?: node.onLongClick
-        node.onHoverChanged = modifier.onHoverChanged ?: node.onHoverChanged
-        node.onDragDelta = modifier.onDragDelta ?: node.onDragDelta
-        node.onNormalizedDrag = modifier.onNormalizedDrag ?: node.onNormalizedDrag
-        node.onScrollDelta = modifier.onScrollDelta ?: node.onScrollDelta
+        node.onClick = modifier.onClick
+        node.onLongClick = modifier.onLongClick
+        node.onHoverChanged = modifier.onHoverChanged
+        node.onDragDelta = modifier.onDragDelta
+        node.onNormalizedDrag = modifier.onNormalizedDrag
+        node.onScrollDelta = modifier.onScrollDelta
 
+        val effectiveHeightDp = if (modifier.heightDp > 0f) modifier.heightDp else modifier.minHeightDp
         encoder.encodeSetLayoutStyle(
             nodeId = node.nodeId,
             flexDir = flexDir,
@@ -162,13 +224,15 @@ class IguanodonSession(
             padB = modifier.padBottomDp,
             gap = gapDp,
             width = modifier.widthDp,
-            height = modifier.heightDp,
+            height = effectiveHeightDp,
             minW = modifier.minWidthDp,
             maxW = modifier.maxWidthDp,
             weight = modifier.weight,
         )
 
-        if (modifier.bgRgba != 0 || modifier.borderW > 0f || modifier.cornerRadiusDp > 0f || modifier.clip) {
+        val hasVisual = modifier.bgRgba != 0 || modifier.borderW > 0f || modifier.cornerRadiusDp > 0f || modifier.clip
+        if (hasVisual || node.hadVisualStyle) {
+            node.hadVisualStyle = hasVisual
             encoder.encodeSetVisualStyle(
                 nodeId = node.nodeId,
                 bgRgba = modifier.bgRgba,
@@ -179,7 +243,9 @@ class IguanodonSession(
             )
         }
 
-        if (modifier.shaderId != 0.toByte()) {
+        val hasShader = modifier.shaderId != 0.toByte() || modifier.shaderP0 != 0f || modifier.shaderP1 != 0f || modifier.shaderP2 != 0f || modifier.shaderP3 != 0f
+        if (hasShader || node.hadShaderEffect) {
+            node.hadShaderEffect = hasShader
             encoder.encodeSetShaderEffect(
                 nodeId = node.nodeId,
                 shaderId = modifier.shaderId,
@@ -187,6 +253,27 @@ class IguanodonSession(
                 p1 = modifier.shaderP1,
                 p2 = modifier.shaderP2,
                 p3 = modifier.shaderP3,
+            )
+        }
+
+        val hasTransform = modifier.offsetXDp != 0f ||
+            modifier.offsetYDp != 0f ||
+            modifier.scaleX != 1f ||
+            modifier.scaleY != 1f ||
+            modifier.alpha != 1f ||
+            modifier.rotationYRad != 0f ||
+            modifier.rotationZRad != 0f
+        if (hasTransform || node.hadTransform) {
+            node.hadTransform = hasTransform
+            encoder.encodeSetNodeTransform(
+                nodeId = node.nodeId,
+                offsetX = modifier.offsetXDp,
+                offsetY = modifier.offsetYDp,
+                scaleX = modifier.scaleX,
+                scaleY = modifier.scaleY,
+                opacity = modifier.alpha,
+                rotYRad = modifier.rotationYRad,
+                rotZRad = modifier.rotationZRad,
             )
         }
 
@@ -205,8 +292,24 @@ class IguanodonSession(
         if (node.onDragDelta != null || node.onNormalizedDrag != null) mask = mask or IguanodonEventMask.DRAG
         if (node.onTextChange != null) mask = mask or IguanodonEventMask.TEXT_INPUT or IguanodonEventMask.KEY
         if (modifier.scrollState != null || node.onScrollDelta != null) mask = mask or IguanodonEventMask.SCROLL
-        if (mask != 0) {
+        if (mask != 0 || node.hadEventMask) {
+            node.hadEventMask = (mask != 0)
             encoder.encodeSetEventMask(node.nodeId, mask)
+        }
+    }
+
+    var transparentBackdrop: Boolean = false
+        private set
+
+    fun setTransparentBackdrop(transparent: Boolean) {
+        transparentBackdrop = transparent
+        encoder.encodeSetBackdropMode(transparent)
+        flushPendingCommands()
+    }
+
+    fun waitGpuIdle() {
+        if (nativeHandle != 0L) {
+            IguanodonNativeBridge.waitIdle(nativeHandle)
         }
     }
 
@@ -306,10 +409,15 @@ class IguanodonSession(
             val f3 = Float.fromBits(readIntLe(eventPollBuffer, offset + 28))
 
             when (evType) {
-                ReverseEventTypes.CLICK -> nodeRegistry[nodeId]?.onClick?.invoke()
-                ReverseEventTypes.LONG_OR_SECONDARY_CLICK -> {
+                ReverseEventTypes.CLICK -> {
                     val node = nodeRegistry[nodeId]
-                    if (node?.onLongClick != null) node.onLongClick?.invoke() else node?.onClick?.invoke()
+                    if (node?.onTextChange != null) {
+                        focusTextField(nodeId)
+                    }
+                    node?.onClick?.invoke()
+                }
+                ReverseEventTypes.LONG_OR_SECONDARY_CLICK -> {
+                    nodeRegistry[nodeId]?.onLongClick?.invoke()
                 }
                 ReverseEventTypes.HOVER_ENTER -> nodeRegistry[nodeId]?.onHoverChanged?.invoke(true)
                 ReverseEventTypes.HOVER_EXIT -> nodeRegistry[nodeId]?.onHoverChanged?.invoke(false)
@@ -318,7 +426,10 @@ class IguanodonSession(
                     if (flags == 0) {
                         node?.onDragDelta?.invoke(f0, f1)
                     }
-                    node?.onNormalizedDrag?.invoke(flags != 0, f2, f3)
+                    if (node?.onNormalizedDrag != null) {
+                        hasActiveSliderDrag = true
+                        node.onNormalizedDrag?.invoke(flags != 0, f2, f3)
+                    }
                 }
                 ReverseEventTypes.SCROLL_DELTA -> {
                     val node = nodeRegistry[nodeId]
@@ -330,16 +441,18 @@ class IguanodonSession(
                     }
                 }
                 ReverseEventTypes.KEY_CHAR -> {
-                    val node = nodeRegistry[nodeId]
-                    if (node?.onTextChange != null && auxU32 > 0) {
+                    val node = resolveActiveTextFieldNode(nodeId)
+                    if (node?.onTextChange != null && auxU32 in 32..126) {
+                        focusedTextFieldNodeId = node.nodeId
                         val next = node.textValue + auxU32.toChar()
                         node.textValue = next
                         node.onTextChange?.invoke(next)
                     }
                 }
                 ReverseEventTypes.KEY_BACKSPACE -> {
-                    val node = nodeRegistry[nodeId]
+                    val node = resolveActiveTextFieldNode(nodeId)
                     if (node?.onTextChange != null && node.textValue.isNotEmpty()) {
+                        focusedTextFieldNodeId = node.nodeId
                         val next = node.textValue.dropLast(1)
                         node.textValue = next
                         node.onTextChange?.invoke(next)
@@ -383,6 +496,9 @@ class IguanodonSession(
         return latestFrameMs
     }
 
+    var hasActiveSliderDrag: Boolean = false
+        private set
+
     fun onPointerMove(x: Float, y: Float) {
         if (nativeHandle != 0L) {
             IguanodonNativeBridge.pointerMove(nativeHandle, x, y)
@@ -391,6 +507,7 @@ class IguanodonSession(
     }
 
     fun onPointerDown(x: Float, y: Float, isRightClickOrLongPress: Boolean = false) {
+        hasActiveSliderDrag = false
         if (nativeHandle != 0L) {
             IguanodonNativeBridge.pointerDown(
                 nativeHandle,
@@ -403,8 +520,17 @@ class IguanodonSession(
     }
 
     fun onPointerUp(x: Float, y: Float) {
+        hasActiveSliderDrag = false
         if (nativeHandle != 0L) {
             IguanodonNativeBridge.pointerUp(nativeHandle, x, y)
+            pollEvents()
+        }
+    }
+
+    fun onPointerCancel() {
+        hasActiveSliderDrag = false
+        if (nativeHandle != 0L) {
+            IguanodonNativeBridge.pointerCancel(nativeHandle)
             pollEvents()
         }
     }
@@ -412,6 +538,13 @@ class IguanodonSession(
     fun onScroll(x: Float, y: Float, deltaY: Float) {
         if (nativeHandle != 0L) {
             IguanodonNativeBridge.scroll(nativeHandle, x, y, deltaY)
+            pollEvents()
+        }
+    }
+
+    fun onScroll2D(x: Float, y: Float, deltaX: Float, deltaY: Float) {
+        if (nativeHandle != 0L) {
+            IguanodonNativeBridge.scroll2D(nativeHandle, x, y, deltaX, deltaY)
             pollEvents()
         }
     }
