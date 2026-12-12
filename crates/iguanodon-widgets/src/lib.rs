@@ -3786,6 +3786,9 @@ pub struct ApplierSceneGraph {
     /// When `true`, omits the opaque theme background quad and clears to `Color::TRANSPARENT`
     /// so Android's system/live wallpaper shines through translucent Vulkan glass & luminosity effects.
     pub transparent_backdrop: bool,
+    /// Shader clock (seconds) used by CPU-simulated materials such as `GlobalMonarchButterflies`;
+    /// kept in sync with the GPU push-constant `time_sec` by the harness before every frame.
+    pub shader_time_sec: f32,
 }
 
 impl Default for ApplierSceneGraph {
@@ -3811,6 +3814,7 @@ impl ApplierSceneGraph {
             smoking_nodes: std::collections::HashMap::new(),
             image_atlas: DynamicImageAtlas::default(),
             transparent_backdrop: false,
+            shader_time_sec: 0.0,
         }
     }
 
@@ -4682,7 +4686,7 @@ impl ApplierSceneGraph {
             };
             border_c.a = (border_c.a * eff_alpha).clamp(0.0, 1.0);
 
-            let is_global_atmo_shader = (17..=21).contains(&node.shader.shader_id);
+            let is_global_atmo_shader = (17..=22).contains(&node.shader.shader_id);
             let border_fx = if is_global_atmo_shader {
                 BorderShaderEffect::None
             } else {
@@ -4853,7 +4857,9 @@ impl ApplierSceneGraph {
                         border_c.b,
                         if node.shader.p1 > 0.5 { 1.0 } else { 0.0 },
                     ]
-                } else if (17..=20).contains(&node.shader.shader_id) {
+                } else if (17..=20).contains(&node.shader.shader_id)
+                    || node.shader.shader_id == ShaderMaterialId::GlobalMonarchButterflies as u8
+                {
                     let size_scale = if node.shader.p3 > 0.05 {
                         node.shader.p3.clamp(0.35, 2.20)
                     } else {
@@ -4868,6 +4874,31 @@ impl ApplierSceneGraph {
                 } else {
                     fill_c.to_array()
                 };
+                // GlobalMonarchButterflies: simulate the flock once per frame on the CPU and upload one
+                // zero-area pose record per butterfly right before the overlay instance.
+                let mut atmo_shadow_c = [0.0_f32; 4];
+                if mat == ShaderMaterialId::GlobalMonarchButterflies {
+                    let mon_params = iguanodon_shaders::monarch::MonarchParams {
+                        intensity: fill_c.a,
+                        density: inst_end_c[0],
+                        variation: inst_end_c[1],
+                        size_scale: inst_end_c[2],
+                    };
+                    let perches = iguanodon_shaders::monarch::select_perches(
+                        out,
+                        box_rect,
+                        mon_params.density,
+                        self.shader_time_sec,
+                    );
+                    let records = iguanodon_shaders::monarch::pose_instances(
+                        box_rect,
+                        self.shader_time_sec,
+                        mon_params,
+                        &perches,
+                    );
+                    atmo_shadow_c = [records.len() as f32, iguanodon_shaders::monarch::POSE_MAGIC, 0.0, 0.0];
+                    out.extend(records);
+                }
                 let inst_border_c = if mat == ShaderMaterialId::ElectricJellyfish && node.shader.p2 > 0.25 {
                     [
                         border_c.r,
@@ -4886,7 +4917,7 @@ impl ApplierSceneGraph {
                     fill_color_end: inst_end_c,
                     border_color: inst_border_c,
                     shadow_color: if is_global_atmo_shader {
-                        [0.0; 4]
+                        atmo_shadow_c
                     } else {
                         [0.0, 0.0, 0.0, 0.28 * eff_alpha]
                     },
@@ -6140,6 +6171,7 @@ impl IguanodonTestHarness {
         let layout_us = layout_start.elapsed_secs_f32() * 1_000_000.0;
 
         let pack_start = FrameTimer::now();
+        self.applier_scene.shader_time_sec = self.app.time_sec;
         let (gpu_instances, materialized_nodes) = if self.applier_scene.is_custom_app_scene() {
             self.applier_scene.build_gpu_instances_with_power(
                 self.app.viewport,
@@ -6217,6 +6249,7 @@ impl IguanodonTestHarness {
             let layout_us = layout_start.elapsed_secs_f32() * 1_000_000.0;
 
             let pack_start = FrameTimer::now();
+            self.applier_scene.shader_time_sec = self.app.time_sec;
             let (gpu_instances, materialized_nodes) = self
                 .applier_scene
                 .build_gpu_instances_with_power(
@@ -6287,6 +6320,50 @@ impl IguanodonTestHarness {
 mod tests {
     use super::*;
     use bench_nodes::*;
+
+    #[test]
+    fn test_global_monarch_overlay_emits_pose_records_before_overlay() {
+        use iguanodon_shaders::monarch::{MAX_POSES, POSE_MAGIC};
+        let mut scene = ApplierSceneGraph::new();
+        scene.insert_child(1, 0, 100, 0);
+        {
+            let n = scene.ensure_node(100, 0);
+            n.layout.width = 400.0;
+            n.layout.height = 860.0;
+            n.shader = ApplierShaderEffect {
+                shader_id: ShaderMaterialId::GlobalMonarchButterflies as u8,
+                p0: 0.9,
+                p1: 1.0,
+                p2: 0.5,
+                p3: 1.0,
+            };
+        }
+        scene.recompute_layout(400.0, 860.0);
+        let theme = ThemeDescriptor::iguanodon_default();
+        let mut total_records = 0;
+        for step in 0..40 {
+            scene.shader_time_sec = step as f32 * 1.7;
+            let (inst, _) = scene.build_gpu_instances(Rect::new(0.0, 0.0, 400.0, 860.0), &theme);
+            let (idx, overlay) = inst
+                .iter()
+                .enumerate()
+                .find(|(_, i)| {
+                    iguanodon_shaders::unpack_material_and_border(i.params[3]).0
+                        == ShaderMaterialId::GlobalMonarchButterflies as u32
+                        && i.rect[2] > 100.0
+                })
+                .expect("monarch overlay instance");
+            assert_eq!(overlay.shadow_color[1], POSE_MAGIC);
+            let n = overlay.shadow_color[0] as usize;
+            assert!(n <= MAX_POSES && n <= idx);
+            for rec in &inst[idx - n..idx] {
+                assert_eq!(rec.rect, [0.0; 4], "pose records must never rasterize");
+                assert_eq!(rec.clip_rect, [0.0; 4]);
+            }
+            total_records += n;
+        }
+        assert!(total_records > 40, "butterflies must be simulated ({total_records})");
+    }
 
     #[test]
     fn test_responsive_window_resize_reflows_layout_and_lazy_list() {

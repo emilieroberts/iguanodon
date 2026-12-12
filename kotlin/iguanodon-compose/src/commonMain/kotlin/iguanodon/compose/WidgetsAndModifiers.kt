@@ -873,6 +873,7 @@ enum class IguanodonShaderMaterialId(val id: Int, val displayName: String) {
     GlobalRisingSmoke(19, "Global Rising Smoke"),
     GlobalCandlelight(20, "Global Candlelight"),
     TranslucentJellyfish(21, "Translucent Jellyfish"),
+    GlobalMonarchButterflies(22, "Global Monarch Butterflies"),
 }
 
 fun Modifier.frostedGlass(
@@ -1095,6 +1096,32 @@ fun Modifier.globalCandlelightShader(
     shaderP0 = intensity.coerceIn(0.08f, 1.0f),
     shaderP1 = density.coerceIn(0.0f, 1.0f),
     shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+/**
+ * Full-screen **Global Monarch Butterflies** overlay (`ShaderMaterialId::GlobalMonarchButterflies = 22`):
+ * depth-layered monarchs flutter in from any screen edge (mostly from the left) and leave mostly
+ * upward off the top, gliding between wing beats and occasionally pausing to bask on the glass or on
+ * an app icon, perch closed-winged on an icon's top edge, or hang beneath an icon from an empty
+ * chrysalis. Apply it to a full-screen, non-interactive box drawn above the icons.
+ *
+ * @param intensity brightness & opacity of the butterflies (`0.08..1.0`).
+ * @param density how many butterflies are flying at once (`0.10` = 2 .. `1.0` = 14).
+ * @param variation individual variation in wing shape, body-to-wing size, number of spots, hue
+ *   and vein weight (`0` = identical monarchs .. `1` = maximum variety).
+ * @param sizeScale average butterfly size multiplier (`0.40..2.00`).
+ */
+fun Modifier.globalMonarchButterfliesShader(
+    intensity: Float = 0.80f,
+    density: Float = 0.50f,
+    variation: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalMonarchButterflies.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = variation.coerceIn(0.0f, 1.0f),
     shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
 )
 

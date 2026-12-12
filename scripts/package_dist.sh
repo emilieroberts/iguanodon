@@ -316,10 +316,15 @@ WORK_AAR="${ROOT_DIR}/target/dist-aar-work"
 rm -rf "${WORK_AAR}"
 mkdir -p "${WORK_AAR}/aar_root/jni/arm64-v8a"
 
-if [[ -f "${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose-release.aar" ]]; then
+# `assembleAndroidMain` (KMP Android library) emits `iguanodon-compose.aar`; older AGP setups emit `-release.aar`.
+GRADLE_AAR="${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose.aar"
+if [[ ! -f "${GRADLE_AAR}" ]]; then
+    GRADLE_AAR="${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose-release.aar"
+fi
+if [[ -f "${GRADLE_AAR}" ]]; then
     python3 -c "
 import zipfile
-with zipfile.ZipFile('${ROOT_DIR}/kotlin/iguanodon-compose/build/outputs/aar/iguanodon-compose-release.aar', 'r') as z:
+with zipfile.ZipFile('${GRADLE_AAR}', 'r') as z:
     z.extractall('${WORK_AAR}/aar_root')
 "
 else

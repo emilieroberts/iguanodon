@@ -21,6 +21,8 @@
 
 use iguanodon_core::{Color, Point};
 
+pub mod monarch;
+
 pub const SPIRV_MAGIC: u32 = 0x07230203;
 
 /// Material/Shader effect IDs encoded into `SdfPrimitiveInstance::params[3]`.
@@ -49,6 +51,7 @@ pub enum ShaderMaterialId {
     GlobalRisingSmoke = 19,
     GlobalCandlelight = 20,
     TranslucentJellyfish = 21,
+    GlobalMonarchButterflies = 22,
 }
 
 impl ShaderMaterialId {
@@ -90,6 +93,7 @@ impl ShaderMaterialId {
             19 => Self::GlobalRisingSmoke,
             20 => Self::GlobalCandlelight,
             21 => Self::TranslucentJellyfish,
+            22 => Self::GlobalMonarchButterflies,
             _ => Self::StandardSdf,
         }
     }
@@ -118,6 +122,7 @@ impl ShaderMaterialId {
             Self::GlobalRisingSmoke => "Global Rising Smoke",
             Self::GlobalCandlelight => "Global Candlelight",
             Self::TranslucentJellyfish => "Translucent Jellyfish",
+            Self::GlobalMonarchButterflies => "Global Monarch Butterflies",
         }
     }
 }
@@ -3153,6 +3158,26 @@ pub fn evaluate_sdf_instance_foreground(
                     acc_a.clamp(0.0, 0.90),
                 );
             }
+        }
+        x if x == ShaderMaterialId::GlobalMonarchButterflies as u32 => {
+            // CPU fallback has no access to sibling instances, so icon-seeking butterflies
+            // pause on the glass instead (see `monarch::select_perches` for the GPU logic).
+            let params = monarch::MonarchParams {
+                intensity: start_c.a,
+                density: if end_c.a > 1.5 { end_c.r.clamp(0.0, 1.0) } else { 0.65 },
+                variation: if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.50 },
+                size_scale: if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.40, 2.00) } else { 1.0 },
+            };
+            let c = monarch::evaluate_global_monarchs(
+                px - inst.rect[0],
+                py - inst.rect[1],
+                inst.rect[2],
+                inst.rect[3],
+                t_sec,
+                params,
+                &[None; monarch::MAX_SLOTS],
+            );
+            fill = Color::rgba(c[0], c[1], c[2], c[3]);
         }
         _ => {}
     }

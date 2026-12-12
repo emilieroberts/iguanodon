@@ -581,7 +581,7 @@ vec4 sample_refracted_scene_under_rain(vec2 refr_px, uint rain_inst_idx) {
             continue;
         }
         uint omat = o_raw % 100u;
-        if (omat >= 17u && omat <= 20u) {
+        if ((omat >= 17u && omat <= 20u) || omat == 22u) {
             continue;
         }
         vec2 o_uv = clamp((refr_px - r.xy) / max(r.zw, vec2(1.0)), 0.0, 1.0);
@@ -1276,6 +1276,565 @@ vec4 evaluate_translucent_jellyfish(
     return vec4(out_rgb, clamp(acc_a, 0.0, 0.90));
 }
 
+// ============================================================================
+// Global Monarch Butterflies (`mat == 22u`)
+// ----------------------------------------------------------------------------
+// Depth-layered monarch butterflies (Danaus plexippus) that flutter in from any screen edge
+// (biased to enter from the left and to leave upward off the top), alternate flapping with
+// glides, and occasionally pause: basking open-winged on the glass or on an app icon, perching
+// closed-winged on an icon's top edge, or hanging beneath an icon, sometimes from a freshly
+// eclosed, empty chrysalis.
+//
+// The flight simulation (life cycles, paths, wing beats, icon perch selection) runs once per
+// frame on the CPU in `iguanodon_shaders::monarch` and is uploaded as one zero-area "pose data"
+// instance per visible butterfly, placed immediately before the overlay instance. The overlay
+// stores the record count in `shadow_color.x` and `MON_POSE_MAGIC` in `shadow_color.y`.
+// Pose record layout (see `monarch::pack_pose`):
+//   corner_radii     = [pos.x, pos.y, head.x, head.y]       (screen px / unit vector)
+//   fill_color_start = [dorsal.x, dorsal.y, scale, span]
+//   fill_color_end   = [side, sweep, z, alpha]
+//   border_color     = [light, chrysalis, legs, seed]
+//   shadow_color     = [anchor.x, anchor.y, shadow, shadow_offset_px]
+//   params           = [0, 0, 0, 22]          (zero-area rect & clip_rect: never rasterized)
+//
+// Inputs: start_c.a = brightness / intensity, end_c.y = individual variation (wing shape,
+// body:wing ratio, spot count, hue, vein weight). Density and size shape the CPU simulation.
+//
+// NOTE: everything below MUST stay in sync with the CPU mirror in
+// `iguanodon-shaders/src/monarch.rs`.
+// ============================================================================
+const int MON_MAX_POSES = 28;
+const float MON_POSE_MAGIC = 22.0;
+const vec2 MON_SHADOW_DIR = vec2(0.48, 0.877);
+const vec3 MON_BLACK = vec3(0.045, 0.034, 0.032);
+const vec2 MON_FW_ROOT = vec2(0.05, 0.10);
+const vec2 MON_HW_ROOT = vec2(0.04, -0.02);
+const vec2 MON_PIVOT = vec2(0.05, 0.06);
+
+uint mon_hash_u(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float mon_h(uint a, uint b) {
+    return float(mon_hash_u(a * 0x9e3779b9u + mon_hash_u(b ^ 0x632be5abu)) & 0x00ffffffu) * (1.0 / 16777215.0);
+}
+
+
+
+
+
+
+
+struct MonPose {
+    vec2 pos;        // thorax centre (overlay-local px)
+    vec2 head;       // unit vector thorax -> head
+    vec2 dorsal;     // unit local +x (right wing in top view / dorsal side in side view)
+    float scale;     // px per forewing length
+    float span;      // open-wing foreshortening (top view), 1 = flat open
+    float side;      // 0 = dorsal top view, 1 = closed-wing side view
+    float sweep;     // side-view wing sweep-back (radians)
+    float z;         // depth: 0 far .. 1 near the glass
+    float alpha;     // pose weight (landing / take-off cross-fades)
+    float light;     // wing tilt lighting
+    float chrys;     // 1 = draw the empty chrysalis (hanging pose)
+    float legs;      // 1 = draw legs reaching to `anchor`
+    vec2 anchor;     // leg / silk attachment point (overlay-local px)
+    float shadow;    // drop-shadow strength
+    vec2 shadow_off; // drop-shadow offset (px)
+    uint seed;       // per-butterfly variation seed
+};
+
+struct MonVar {
+    vec2 apex;
+    vec2 tornus;
+    float hw;
+    float body;
+    float spot_p;
+    float hue;
+    float vein;
+    float band;
+    float male;
+};
+
+vec2 mon_rot(vec2 p, float a) {
+    float c = cos(a);
+    float s = sin(a);
+    return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+float mon_sd_tri(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
+    vec2 e0 = p1 - p0;
+    vec2 e1 = p2 - p1;
+    vec2 e2 = p0 - p2;
+    vec2 v0 = p - p0;
+    vec2 v1 = p - p1;
+    vec2 v2 = p - p2;
+    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
+    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
+    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                     vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                 vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+    return -sqrt(d.x) * sign(d.y);
+}
+
+float mon_sd_ellipse(vec2 p, vec2 r) {
+    float k0 = length(p / r);
+    float k1 = length(p / (r * r));
+    return (k1 < 1e-5) ? -min(r.x, r.y) : k0 * (k0 - 1.0) / k1;
+}
+
+float mon_smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float mon_seg(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+vec4 mon_over(vec4 dst_premul, vec3 rgb, float a) {
+    return vec4(rgb * a + dst_premul.rgb * (1.0 - a), a + dst_premul.a * (1.0 - a));
+}
+
+MonVar mon_variation(uint seed, float irreg) {
+    MonVar v;
+    float fl = 1.0 + (mon_h(seed, 31u) - 0.5) * 0.20 * irreg;
+    v.apex = (vec2(1.00, 0.02) + vec2(mon_h(seed, 32u) - 0.5, mon_h(seed, 33u) - 0.5) * vec2(0.12, 0.24) * irreg) * fl;
+    v.tornus = (vec2(0.62, -0.40) + vec2(mon_h(seed, 34u) - 0.5, mon_h(seed, 35u) - 0.5) * vec2(0.14, 0.12) * irreg) * fl;
+    v.hw = 1.0 + (mon_h(seed, 36u) - 0.5) * 0.30 * irreg;
+    v.body = 1.0 + (mon_h(seed, 37u) - 0.5) * 0.70 * irreg;
+    v.spot_p = clamp(0.95 - mon_h(seed, 38u) * 0.85 * irreg, 0.10, 1.0);
+    v.hue = (mon_h(seed, 39u) - 0.5) * irreg;
+    v.vein = 0.013 * (1.0 + (mon_h(seed, 40u) - 0.5) * 0.9 * irreg);
+    v.band = 0.082 * (1.0 + (mon_h(seed, 41u) - 0.5) * 0.6 * irreg);
+    v.male = (mon_h(seed, 42u) < 0.5) ? 1.0 : 0.0;
+    return v;
+}
+
+float mon_fore_sd(vec2 q, MonVar v) {
+    return mon_sd_tri(q, MON_FW_ROOT, v.apex, v.tornus) - 0.035;
+}
+
+float mon_hind_sd(vec2 q, MonVar v) {
+    vec2 c = vec2(0.31, -0.44) * v.hw;
+    float de = mon_sd_ellipse(mon_rot(q - c, 0.30), vec2(0.30, 0.37) * v.hw);
+    float dt = mon_sd_tri(q, vec2(0.03, 0.06), vec2(0.50, -0.10) * v.hw, vec2(0.07, -0.62) * v.hw);
+    return mon_smin(de, dt, 0.07);
+}
+
+vec3 mon_orange(float rn, float hue, bool under, bool fore) {
+    vec3 deep = vec3(0.92, 0.35 + 0.11 * hue, 0.03);
+    vec3 lite = vec3(1.00, 0.62 + 0.12 * hue, 0.15 + 0.05 * hue);
+    vec3 c = mix(deep, lite, smoothstep(0.10, 1.0, rn));
+    if (under) {
+        vec3 tan_c = vec3(0.97, 0.74 + 0.06 * hue, 0.43);
+        c = mix(c, tan_c, fore ? 0.22 : 0.80);
+    }
+    return c;
+}
+
+// Two rows of white marginal dots inside the black wing border.
+float mon_dot_rows(float s, float u, float band, float aa, float spot_p, uint seed, uint wing) {
+    float m = 0.0;
+    float sp1 = 0.046;
+    float cell1 = floor(s / sp1);
+    if (mon_h(seed ^ (wing * 977u), uint(int(cell1) + 4096) * 2u) < spot_p) {
+        float dd = length(vec2(s - (cell1 + 0.5) * sp1, u - band * 0.30)) - 0.0135;
+        m = max(m, 1.0 - smoothstep(-aa, aa, dd));
+    }
+    float sp2 = 0.062;
+    float cell2 = floor(s / sp2 + 0.5);
+    if (mon_h(seed ^ (wing * 977u + 31u), uint(int(cell2) + 4096) * 2u + 1u) < spot_p) {
+        float dd = length(vec2((s - cell2 * sp2) * 0.9, u - band * 0.70)) - 0.018;
+        m = max(m, 1.0 - smoothstep(-aa, aa, dd));
+    }
+    return m;
+}
+
+vec3 mon_hind_color(vec2 q, MonVar v, bool under, float d, float aa, uint seed) {
+    vec2 rq = q - MON_HW_ROOT;
+    float r = length(rq);
+    float a = atan(rq.y, rq.x);
+    const float A0 = -1.52;
+    const float A1 = -0.17;
+    float an = clamp((a - A0) / (A1 - A0), 0.0, 1.0);
+    float r_edge = 0.78 * v.hw;
+    float rn = r / r_edge;
+    vec3 c = mon_orange(rn, v.hue, under, false);
+
+    // Radiating veins + closed discal cell
+    float an_c = an + 0.04 * sin(rn * 4.0);
+    float dA = A1 - A0;
+    float cell = 0.44;
+    float vd = 1e3;
+    if (rn > cell - 0.02) {
+        float k = clamp(floor(an_c * 7.0 + 0.5), 1.0, 6.0);
+        vd = abs(an_c - k / 7.0) * dA * r;
+    }
+    vd = min(vd, abs(an_c - 0.28) * dA * r);
+    vd = min(vd, abs(an_c - 0.72) * dA * r);
+    if (an_c > 0.28 && an_c < 0.72) {
+        vd = min(vd, abs(rn - cell) * r_edge);
+    }
+    float vw = v.vein * (0.80 + 0.5 * (1.0 - clamp(rn, 0.0, 1.0))) * (v.male > 0.5 ? 0.80 : 1.10);
+    float vein = 1.0 - smoothstep(vw - aa, vw + aa, vd);
+    if (under) {
+        c = mix(c, vec3(1.0, 0.93, 0.78), 0.55 * (1.0 - smoothstep(vw + aa, vw * 2.2 + aa, vd)));
+    }
+    c = mix(c, MON_BLACK, vein);
+
+    // Male androconial scent patch on the upper hindwing
+    if (v.male > 0.5 && !under) {
+        vec2 sp = MON_HW_ROOT + vec2(cos(A0 + dA * (2.0 / 7.0)), sin(A0 + dA * (2.0 / 7.0))) * (0.58 * r_edge);
+        float ds = length(mon_rot(q - sp, -(A0 + dA * (2.0 / 7.0))) / vec2(1.0, 0.55)) - 0.026;
+        c = mix(c, MON_BLACK, 1.0 - smoothstep(-aa, aa, ds));
+    }
+
+    // Black border with two rows of white dots
+    float band = v.band * 1.15;
+    float u = -d;
+    c = mix(c, MON_BLACK, 1.0 - smoothstep(band - aa, band + aa, u));
+    if (u < band + aa && r > 0.30) {
+        vec2 ec = mon_rot(q - vec2(0.31, -0.44) * v.hw, 0.30);
+        float s = (atan(ec.y, ec.x) + 3.14159265) * 0.33;
+        float dots = mon_dot_rows(s, u, band, aa, v.spot_p, seed, 2u);
+        c = mix(c, vec3(0.97, 0.96, 0.92), dots);
+    }
+    return c;
+}
+
+vec3 mon_fore_color(vec2 q, MonVar v, bool under, float d, float aa, uint seed) {
+    vec2 ca = v.apex - MON_FW_ROOT;
+    vec2 ct = v.tornus - MON_FW_ROOT;
+    vec2 rq = q - MON_FW_ROOT;
+    float r = length(rq);
+    float a = atan(rq.y, rq.x);
+    float a_ap = atan(ca.y, ca.x);
+    float a_to = atan(ct.y, ct.x);
+    float dA = a_ap - a_to;
+    float an = clamp((a_ap - a) / dA, 0.0, 1.0);
+    float r_edge = mix(length(ca), length(ct), an);
+    float rn = r / max(r_edge, 1e-3);
+    float t_ap = clamp(dot(rq, ca) / dot(ca, ca), 0.0, 1.2);
+    vec3 c = mon_orange(rn, v.hue, under, true);
+
+    // Veins: long discal cell from the root, then 6 sectors fanning to the margin
+    float an_c = an + 0.05 * sin(rn * 3.0);
+    float cell = 0.52;
+    float vd = 1e3;
+    if (rn > cell - 0.02) {
+        float k = clamp(floor(an_c * 6.0 + 0.5), 1.0, 5.0);
+        vd = abs(an_c - k / 6.0) * dA * r;
+    }
+    vd = min(vd, abs(an_c - 0.17) * dA * r);
+    vd = min(vd, abs(an_c - 0.66) * dA * r);
+    if (an_c > 0.17 && an_c < 0.66) {
+        vd = min(vd, abs(rn - cell) * r_edge);
+    }
+    float vw = v.vein * (0.80 + 0.5 * (1.0 - clamp(rn, 0.0, 1.0))) * (v.male > 0.5 ? 0.85 : 1.10);
+    float vein = 1.0 - smoothstep(vw - aa, vw + aa, vd);
+    if (under) {
+        c = mix(c, vec3(1.0, 0.92, 0.76), 0.45 * (1.0 - smoothstep(vw + aa, vw * 2.2 + aa, vd)));
+    }
+    c = mix(c, MON_BLACK, vein);
+
+    // Black border widening into the apical patch
+    float apex_zone = smoothstep(0.62, 1.0, t_ap) * (1.0 - smoothstep(0.15, 0.62, an));
+    float band = v.band * (1.0 + 1.25 * apex_zone);
+    float u = -d;
+    c = mix(c, MON_BLACK, 1.0 - smoothstep(band - aa, band + aa, u));
+
+    // Sub-apical pale orange & white spots
+    for (int j = 0; j < 4; ++j) {
+        if (j == 3 && mon_h(seed, 51u) > v.spot_p) {
+            break;
+        }
+        vec2 m = mix(v.apex, v.tornus, 0.07 + 0.12 * float(j));
+        vec2 cj = m + normalize(MON_FW_ROOT - m) * (0.135 + 0.018 * float(j));
+        float dj = length(q - cj) - (0.027 - 0.003 * float(j));
+        vec3 sc = (j < 2) ? vec3(1.0, 0.78, 0.42) : vec3(0.97, 0.96, 0.92);
+        c = mix(c, sc, 1.0 - smoothstep(-aa, aa, dj));
+    }
+
+    // Marginal dot rows along the outer margin (apex -> tornus)
+    vec2 om = v.tornus - v.apex;
+    float L = length(om);
+    vec2 od = om / max(L, 1e-4);
+    vec2 n_in = vec2(-od.y, od.x);
+    if (dot(MON_FW_ROOT - v.apex, n_in) < 0.0) {
+        n_in = -n_in;
+    }
+    float s = dot(q - v.apex, od);
+    float u_m = dot(q - v.apex, n_in) + 0.035;
+    if (s > -0.01 && s < L + 0.02 && u_m < v.band + aa) {
+        float dots = mon_dot_rows(s + 0.02, u_m, v.band, aa, v.spot_p, seed, 1u);
+        c = mix(c, vec3(0.97, 0.96, 0.92), dots);
+    }
+    // A short row of tiny dots along the costa near the apex
+    if (t_ap > 0.55 && u < v.band * 0.6) {
+        float sc_c = t_ap * length(ca);
+        float cc = floor(sc_c / 0.05);
+        float dd = length(vec2(sc_c - (cc + 0.5) * 0.05, u - v.band * 0.32)) - 0.011;
+        if (mon_h(seed ^ 0x77u, uint(int(cc) + 512)) < v.spot_p) {
+            c = mix(c, vec3(0.97, 0.96, 0.92), 1.0 - smoothstep(-aa, aa, dd));
+        }
+    }
+    return c;
+}
+
+// Silhouette coverage used for the soft drop shadow (wings + body only).
+float mon_silhouette(vec2 q, MonPose p, MonVar v, float blur) {
+    float d;
+    if (p.side > 0.5) {
+        vec2 qf = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.06);
+        vec2 qh = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.30);
+        d = min(mon_fore_sd(qf, v), mon_hind_sd(qh, v));
+    } else {
+        float sp = max(p.span, 0.07);
+        vec2 qw = vec2(abs(q.x) / sp, q.y);
+        d = min(mon_fore_sd(qw, v), mon_hind_sd(qw, v)) * max(sp, 0.25);
+    }
+    float db = mon_sd_ellipse(q - vec2(0.0, -0.20 * v.body), vec2(0.07, 0.48) * v.body);
+    d = min(d, db);
+    return 1.0 - smoothstep(-blur, blur, d);
+}
+
+// Shades one butterfly in its local frame `q` (x = dorsal/right, y = head), returns premultiplied RGBA.
+vec4 mon_shade(vec2 q, MonPose p, MonVar v, float aa, vec2 anchor_q) {
+    vec4 acc = vec4(0.0);
+    bool side = p.side > 0.5;
+    float b = v.body;
+
+    // 0. Empty chrysalis shell hanging from the icon edge (behind the butterfly)
+    if (p.chrys > 0.5) {
+        vec2 cq = q - anchor_q;  // y points to head (= up); chrysalis hangs below the anchor
+        float stalk = mon_seg(cq, vec2(0.0, 0.0), vec2(0.0, -0.10)) - 0.012;
+        vec2 cc = cq - vec2(0.0, -0.40);
+        float shell = mon_sd_ellipse(cc, vec2(0.17, 0.30));
+        // split open at the bottom where the butterfly emerged
+        float split = cc.y + 0.17 + 0.05 * sin(cc.x * 40.0);
+        float shell_d = max(shell, -split);
+        if (shell_d < aa) {
+            float rim = smoothstep(-0.06, 0.0, shell_d);
+            float crumple = 0.5 + 0.5 * sin(cc.x * 55.0 + cc.y * 21.0) * sin(cc.y * 37.0 - cc.x * 13.0);
+            vec3 sc = mix(vec3(0.80, 0.86, 0.80), vec3(0.97, 0.98, 0.95), crumple * 0.6 + rim * 0.4);
+            float gold = 0.0;
+            for (int g = -1; g <= 1; g += 2) {
+                gold = max(gold, 1.0 - smoothstep(-aa, aa, length(cc - vec2(0.085 * float(g), 0.20)) - 0.014));
+                gold = max(gold, 1.0 - smoothstep(-aa, aa, length(cc - vec2(0.06 * float(g), -0.05)) - 0.010));
+            }
+            sc = mix(sc, vec3(0.96, 0.78, 0.28), gold);
+            float sa = (0.30 + 0.45 * rim + 0.25 * gold) * (1.0 - smoothstep(-aa, aa, shell_d));
+            acc = mon_over(acc, sc, sa);
+        }
+        if (stalk < aa) {
+            acc = mon_over(acc, MON_BLACK, 1.0 - smoothstep(-aa, aa, stalk));
+        }
+    }
+
+    // 1. Legs gripping the perch
+    if (p.legs > 0.5) {
+        float dl = 1e3;
+        vec2 hips[3] = vec2[3](vec2(-0.05, 0.09 * b), vec2(-0.06, 0.03 * b), vec2(-0.05, -0.03 * b));
+        // Hanging from a chrysalis: the legs grip the lower half of the empty shell
+        vec2 grip = (p.chrys > 0.5) ? anchor_q + vec2(0.07, -0.60) : anchor_q;
+        for (int i = 0; i < 3; ++i) {
+            vec2 foot = grip + vec2(0.0, (float(i) - 1.0) * 0.07);
+            vec2 knee = mix(hips[i], foot, 0.5) + vec2(-0.06, 0.03 * (float(i) - 1.0));
+            dl = min(dl, min(mon_seg(q, hips[i], knee), mon_seg(q, knee, foot)));
+        }
+        float lw = 0.010;
+        if (dl < lw + aa) {
+            acc = mon_over(acc, MON_BLACK, 1.0 - smoothstep(lw - aa, lw + aa, dl));
+        }
+    }
+
+    // 2. Wings (hindwing behind forewing)
+    vec2 qf;
+    vec2 qh;
+    float aw;
+    if (side) {
+        qf = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.06);
+        qh = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.30);
+        aw = aa;
+    } else {
+        float sp = max(p.span, 0.07);
+        qf = vec2(abs(q.x) / sp, q.y);
+        qh = qf;
+        aw = aa / max(sp, 0.18);
+    }
+    float dh = mon_hind_sd(qh, v);
+    if (dh < aw) {
+        vec3 c = mon_hind_color(qh, v, side, dh, aw, p.seed) * p.light;
+        acc = mon_over(acc, c, (1.0 - smoothstep(-aw, aw, dh)));
+    }
+    float df = mon_fore_sd(qf, v);
+    if (df < aw) {
+        vec3 c = mon_fore_color(qf, v, side, df, aw, p.seed) * p.light;
+        acc = mon_over(acc, c, (1.0 - smoothstep(-aw, aw, df)));
+    }
+
+    // 3. Body: head, thorax, abdomen with white dots and a soft cylindrical highlight
+    float d_head = length(q - vec2(0.0, 0.17 * b)) - 0.056 * b;
+    float d_thx = mon_sd_ellipse(q - vec2(0.0, 0.04 * b), vec2(0.078, 0.13) * b);
+    float d_abd = mon_sd_ellipse(q - vec2(0.0, -0.37 * b), vec2(0.054, 0.30) * b);
+    float d_body = min(min(d_head, d_thx), d_abd);
+    if (d_body < aa) {
+        float cyl = clamp(1.0 - abs(q.x) / (0.08 * b), 0.0, 1.0);
+        vec3 bc = MON_BLACK + vec3(0.10, 0.09, 0.09) * cyl * cyl;
+        if (min(d_head, d_thx) < 0.0) {
+            float cell_sz = 0.040 * b;
+            vec2 g = q / cell_sz;
+            vec2 gi = floor(g);
+            vec2 gf = fract(g) - 0.5;
+            float hh = mon_h(p.seed ^ 0x51u, uint(int(gi.x) + 64) * 131u + uint(int(gi.y) + 64));
+            if (hh < 0.50) {
+                float dd = (length(gf) - 0.22) * cell_sz;
+                bc = mix(bc, vec3(0.96), 1.0 - smoothstep(-aa, aa, dd));
+            }
+        } else if (d_abd < 0.0) {
+            float fy = (q.y + 0.14 * b) / (0.065 * b);
+            float ring = abs(fract(fy) - 0.5) * 0.065 * b;
+            float side_x = abs(abs(q.x) - 0.040 * b);
+            float dd = length(vec2(side_x, ring)) - 0.010 * b;
+            if (q.y < -0.12 * b && q.y > -0.62 * b) {
+                bc = mix(bc, vec3(0.92), (1.0 - smoothstep(-aa, aa, dd)) * 0.85);
+            }
+        }
+        acc = mon_over(acc, bc, 1.0 - smoothstep(-aa, aa, d_body));
+    }
+
+    // 4. Clubbed antennae
+    vec2 a_base = vec2(0.018, 0.21 * b);
+    float d_ant;
+    if (side) {
+        vec2 t1 = vec2(0.17, 0.64 * b);
+        vec2 t2 = vec2(0.08, 0.66 * b);
+        d_ant = min(min(mon_seg(q, a_base, t1), mon_seg(q, a_base, t2)) - 0.0085,
+                    min(length(q - t1), length(q - t2)) - 0.020);
+    } else {
+        vec2 qa = vec2(abs(q.x), q.y);
+        vec2 tip = vec2(0.17, 0.62 * b);
+        d_ant = min(mon_seg(qa, a_base, tip) - 0.0085, length(qa - tip) - 0.020);
+    }
+    if (d_ant < aa) {
+        float lw_a = 1.0 - smoothstep(-aa, aa, d_ant);
+        acc = mon_over(acc, MON_BLACK, lw_a);
+    }
+    return acc;
+}
+
+
+
+
+// vec3(span, light, bob) for flapping flight with occasional glides
+
+// Slow basking: wings mostly open with an occasional slow close & re-open
+
+
+
+
+
+
+// Top-view dorsal frame: right wing on screen-right when the head points up.
+
+// Computes up to two poses (flight + perch during landing / take-off cross-fades) for one slot.
+
+vec4 mon_render_pose(vec2 px, MonPose p, float irreg, float eff_int) {
+    if (p.alpha <= 0.003) {
+        return vec4(0.0);
+    }
+    vec2 d = px - p.pos;
+    float S = max(p.scale, 1.0);
+    float reach = S * ((p.chrys > 0.5) ? 2.1 : 1.45) + length(p.shadow_off) + 4.0;
+    if (dot(d, d) > reach * reach) {
+        return vec4(0.0);
+    }
+    MonVar v = mon_variation(p.seed, irreg);
+    float aa = mix(2.4, 0.9, p.z) / S;
+    vec2 q = vec2(dot(d, p.dorsal), dot(d, p.head)) / S;
+    vec2 anchor_q = vec2(dot(p.anchor - p.pos, p.dorsal), dot(p.anchor - p.pos, p.head)) / S;
+
+    vec4 body = mon_shade(q, p, v, aa, anchor_q);
+
+    // Depth: farther butterflies are smaller (via scale), softer, slightly hazier and more translucent
+    vec3 rgb = (body.a > 1e-4) ? body.rgb / body.a : vec3(0.0);
+    float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
+    rgb = mix(rgb, vec3(lum), (1.0 - p.z) * 0.28);
+    rgb *= mix(0.60, 1.10, eff_int);
+    float a_mul = mix(0.50, 1.0, eff_int) * mix(0.66, 1.0, p.z) * p.alpha;
+    vec4 res = vec4(rgb * body.a * a_mul, body.a * a_mul);
+
+    if (p.shadow > 0.003 && res.a < 0.995) {
+        vec2 ds = d - p.shadow_off;
+        vec2 qs = vec2(dot(ds, p.dorsal), dot(ds, p.head)) / S;
+        float blur = 0.04 + length(p.shadow_off) / S * 0.18;
+        float sil = mon_silhouette(qs, p, v, blur);
+        float sa = sil * p.shadow * mix(0.55, 1.0, eff_int) * p.alpha;
+        res = vec4(res.rgb + vec3(0.01, 0.008, 0.02) * sa * (1.0 - res.a), res.a + sa * (1.0 - res.a));
+    }
+    return res;
+}
+
+MonPose mon_unpack_pose(SdfInstance d) {
+    MonPose p;
+    p.pos = d.corner_radii.xy;
+    p.head = d.corner_radii.zw;
+    p.dorsal = d.fill_color_start.xy;
+    p.scale = d.fill_color_start.z;
+    p.span = d.fill_color_start.w;
+    p.side = d.fill_color_end.x;
+    p.sweep = d.fill_color_end.y;
+    p.z = d.fill_color_end.z;
+    p.alpha = d.fill_color_end.w;
+    p.light = d.border_color.x;
+    p.chrys = d.border_color.y;
+    p.legs = d.border_color.z;
+    p.seed = uint(d.border_color.w + 0.5);
+    p.anchor = d.shadow_color.xy;
+    p.shadow = d.shadow_color.z;
+    p.shadow_off = MON_SHADOW_DIR * d.shadow_color.w;
+    return p;
+}
+
+vec4 evaluate_global_monarchs(vec2 screen_px, uint self_idx, vec4 count_and_magic, float intensity, float irreg_in) {
+    if (abs(count_and_magic.y - MON_POSE_MAGIC) > 0.01) {
+        return vec4(0.0);
+    }
+    int n = min(int(count_and_magic.x + 0.5), min(MON_MAX_POSES, int(self_idx)));
+    float eff_int = clamp(intensity, 0.12, 1.0);
+    float irreg = clamp(irreg_in, 0.0, 1.0);
+    vec4 acc = vec4(0.0);
+    for (int j = 0; j < MON_MAX_POSES; ++j) {
+        if (j >= n) {
+            break;
+        }
+        SdfInstance d = u_instances.instances[self_idx - uint(n) + uint(j)];
+        // Cheap bounding-circle cull before unpacking & shading
+        vec2 dp = screen_px - d.corner_radii.xy;
+        float reach = d.fill_color_start.z * ((d.border_color.y > 0.5) ? 2.1 : 1.45) + d.shadow_color.w + 4.0;
+        if (dot(dp, dp) > reach * reach) {
+            continue;
+        }
+        vec4 c = mon_render_pose(screen_px, mon_unpack_pose(d), irreg, eff_int);
+        acc = c + acc * (1.0 - c.a);
+    }
+    if (acc.a <= 0.002) {
+        return vec4(0.0);
+    }
+    return vec4(clamp(acc.rgb / acc.a, 0.0, 1.0), clamp(acc.a, 0.0, 1.0));
+}
+
 void main() {
     SdfInstance inst = u_instances.instances[v_inst_idx];
     uint raw_mat = uint(floor(inst.params.w + 0.001));
@@ -1760,6 +2319,10 @@ void main() {
     } else if (mat == 21u) {
         // TranslucentJellyfish: Swimming bioluminescent medusa bells & trailing tentacles over existing wallpaper
         fill = evaluate_translucent_jellyfish(v_px - inst.rect.xy, inst.rect.zw, t_sec, start_c, end_c);
+    } else if (mat == 22u) {
+        // GlobalMonarchButterflies: depth-layered monarchs that fly across, bask, perch on and hang from icons
+        float mon_irreg = (end_c.a > 1.5) ? clamp(end_c.y, 0.0, 1.0) : 0.50;
+        fill = evaluate_global_monarchs(v_px, v_inst_idx, inst.shadow_color, start_c.a, mon_irreg);
     }
 
     // 5. Interior rim & border stroke for GentleSmokeBorder, FireBorder, PulsingFieryBorder, Prismatic, Candlelight, or Frost
