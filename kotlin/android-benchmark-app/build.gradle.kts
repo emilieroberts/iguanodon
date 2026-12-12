@@ -16,38 +16,19 @@
 
 plugins {
     alias(libs.plugins.androidApplication)
-    alias(libs.plugins.kotlinMultiplatform)
-    alias(libs.plugins.composeMultiplatform)
     alias(libs.plugins.composeCompiler)
-}
-
-kotlin {
-    androidTarget {
-        compilerOptions {
-            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-        }
-    }
-    sourceSets {
-        val androidMain by getting {
-            kotlin.srcDir("src/main/kotlin")
-            dependencies {
-                implementation(project(":iguanodon-compose"))
-            }
-        }
-    }
 }
 
 android {
     namespace = "iguanodon.android.benchmark"
-    compileSdk = 35
-
-    sourceSets["main"].manifest.srcFile("src/main/AndroidManifest.xml")
-    sourceSets["main"].jniLibs.srcDir("src/main/jniLibs")
+    compileSdk {
+        version = release(37)
+    }
 
     defaultConfig {
         applicationId = "dev.iguanodon.android.benchmark"
         minSdk = 26 // Android 8.0+ (Vulkan 1.1+ baseline)
-        targetSdk = 35
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
 
@@ -66,4 +47,18 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    buildFeatures {
+        compose = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+dependencies {
+    implementation(project(":iguanodon-compose"))
 }

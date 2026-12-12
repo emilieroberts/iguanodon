@@ -89,6 +89,8 @@ fi
 ANDROID_SO="${ROOT_DIR}/target/aarch64-linux-android/release/libiguanodon_ffi.so"
 if [[ -f "${ANDROID_SO}" ]]; then
     cp "${ANDROID_SO}" "${DIST_DIR}/native/android-arm64-v8a/libiguanodon_ffi.so"
+    mkdir -p "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/arm64-v8a"
+    cp "${ANDROID_SO}" "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/arm64-v8a/libiguanodon_ffi.so"
     mkdir -p "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/arm64-v8a"
     cp "${ANDROID_SO}" "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/arm64-v8a/libiguanodon_ffi.so" 2>/dev/null || true
     echo "[+] Included Android arm64-v8a libiguanodon_ffi.so"
@@ -97,6 +99,8 @@ ANDROID_X64_SO="${ROOT_DIR}/target/x86_64-linux-android/release/libiguanodon_ffi
 if [[ -f "${ANDROID_X64_SO}" ]]; then
     mkdir -p "${DIST_DIR}/native/android-x86_64"
     cp "${ANDROID_X64_SO}" "${DIST_DIR}/native/android-x86_64/libiguanodon_ffi.so"
+    mkdir -p "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/x86_64"
+    cp "${ANDROID_X64_SO}" "${ROOT_DIR}/kotlin/iguanodon-compose/src/androidMain/jniLibs/x86_64/libiguanodon_ffi.so"
     mkdir -p "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/x86_64"
     cp "${ANDROID_X64_SO}" "${ROOT_DIR}/kotlin/android-benchmark-app/src/main/jniLibs/x86_64/libiguanodon_ffi.so" 2>/dev/null || true
     echo "[+] Included Android x86_64 libiguanodon_ffi.so"
@@ -279,7 +283,7 @@ if [[ ! -w "${HOME}/.android" ]]; then
     export ANDROID_USER_HOME="/tmp/iguanodon-android-home"
 fi
 if [[ -d "${ANDROID_HOME:-}" || -d "${ANDROID_SDK_ROOT:-}" || -d "${HOME}/Android/Sdk" ]]; then
-    ./gradlew :iguanodon-compose:desktopJar :iguanodon-compose:assembleRelease --offline --no-daemon
+    ./gradlew :iguanodon-compose:desktopJar :iguanodon-compose:assembleAndroidMain --offline --no-daemon
 else
     ./gradlew :iguanodon-compose:desktopJar --offline --no-daemon
 fi

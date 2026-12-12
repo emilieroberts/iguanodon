@@ -519,6 +519,10 @@ open class IguanodonModifier(
     val weight: Float = 0f,
     val offsetXDp: Float = 0f,
     val offsetYDp: Float = 0f,
+    val scaleX: Float = 1f,
+    val scaleY: Float = 1f,
+    val rotationYRad: Float = 0f,
+    val rotationZRad: Float = 0f,
     val bgRgba: Int = 0,
     val borderRgba: Int = 0,
     val borderW: Float = 0f,
@@ -554,6 +558,10 @@ open class IguanodonModifier(
         weight: Float = this.weight,
         offsetXDp: Float = this.offsetXDp,
         offsetYDp: Float = this.offsetYDp,
+        scaleX: Float = this.scaleX,
+        scaleY: Float = this.scaleY,
+        rotationYRad: Float = this.rotationYRad,
+        rotationZRad: Float = this.rotationZRad,
         bgRgba: Int = this.bgRgba,
         borderRgba: Int = this.borderRgba,
         borderW: Float = this.borderW,
@@ -588,6 +596,10 @@ open class IguanodonModifier(
         weight = weight,
         offsetXDp = offsetXDp,
         offsetYDp = offsetYDp,
+        scaleX = scaleX,
+        scaleY = scaleY,
+        rotationYRad = rotationYRad,
+        rotationZRad = rotationZRad,
         bgRgba = bgRgba,
         borderRgba = borderRgba,
         borderW = borderW,
@@ -627,6 +639,10 @@ open class IguanodonModifier(
             weight = if (other.weight > 0f) other.weight else this.weight,
             offsetXDp = this.offsetXDp + other.offsetXDp,
             offsetYDp = this.offsetYDp + other.offsetYDp,
+            scaleX = this.scaleX * other.scaleX,
+            scaleY = this.scaleY * other.scaleY,
+            rotationYRad = this.rotationYRad + other.rotationYRad,
+            rotationZRad = this.rotationZRad + other.rotationZRad,
             bgRgba = if (other.bgRgba != 0) other.bgRgba else this.bgRgba,
             borderRgba = if (other.borderRgba != 0) other.borderRgba else this.borderRgba,
             borderW = if (other.borderW > 0f) other.borderW else this.borderW,
@@ -748,6 +764,34 @@ fun Modifier.clip(shape: Shape): Modifier = copyWith(
 
 fun Modifier.alpha(alpha: Float): Modifier = copyWith(alpha = alpha.coerceIn(0f, 1f))
 
+fun Modifier.scale(scale: Float): Modifier = copyWith(
+    scaleX = scale.coerceAtLeast(0f),
+    scaleY = scale.coerceAtLeast(0f),
+)
+
+fun Modifier.scale(scaleX: Float, scaleY: Float): Modifier = copyWith(
+    scaleX = scaleX.coerceAtLeast(0f),
+    scaleY = scaleY.coerceAtLeast(0f),
+)
+
+fun Modifier.graphicsTransform(
+    offsetXDp: Float = 0f,
+    offsetYDp: Float = 0f,
+    scaleX: Float = 1f,
+    scaleY: Float = 1f,
+    alpha: Float = 1f,
+    rotationYRad: Float = 0f,
+    rotationZRad: Float = 0f,
+): Modifier = copyWith(
+    offsetXDp = this.offsetXDp + offsetXDp,
+    offsetYDp = this.offsetYDp + offsetYDp,
+    scaleX = this.scaleX * scaleX.coerceAtLeast(0f),
+    scaleY = this.scaleY * scaleY.coerceAtLeast(0f),
+    alpha = (this.alpha * alpha).coerceIn(0f, 1f),
+    rotationYRad = this.rotationYRad + rotationYRad,
+    rotationZRad = this.rotationZRad + rotationZRad,
+)
+
 fun Modifier.clickable(
     enabled: Boolean = true,
     onClickLabel: String? = null,
@@ -762,6 +806,15 @@ fun Modifier.combinedClickable(
     onDoubleClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ): Modifier = if (enabled) copyWith(onClick = onClick, onLongClick = onLongClick) else this
+
+/**
+ * Attaches a 120Hz normalized pointer/touch drag listener (`normX`, `normY` in `0f..1f` across node bounds).
+ * Fires immediately on pointer-down (`isDown == true`) for tap-to-seek and continuously during drag (`isDown == false`).
+ */
+fun Modifier.normalizedDrag(
+    enabled: Boolean = true,
+    onDrag: (isDown: Boolean, normX: Float, normY: Float) -> Unit,
+): Modifier = if (enabled) copyWith(onNormalizedDrag = onDrag) else this
 
 fun Modifier.hoverable(
     interactionSource: MutableInteractionSource,
@@ -813,6 +866,13 @@ enum class IguanodonShaderMaterialId(val id: Int, val displayName: String) {
     FlowingGentleGradient(11, "Flowing Yellow-White"),
     ElectricJellyfish(12, "Electric Jellyfish"),
     SubtleGlassReflection(13, "Subtle Reflection"),
+    IconAtlas(15, "Icon Atlas"),
+    AuroraLuminosity(16, "Aurora Luminosity"),
+    GlobalRaindrops(17, "Global Raindrops"),
+    GlobalFog(18, "Global Fog"),
+    GlobalRisingSmoke(19, "Global Rising Smoke"),
+    GlobalCandlelight(20, "Global Candlelight"),
+    TranslucentJellyfish(21, "Translucent Jellyfish"),
 }
 
 fun Modifier.frostedGlass(
@@ -940,10 +1000,123 @@ fun Modifier.flowingGradient(
  */
 fun Modifier.electricJellyfishBackdrop(
     darkTheme: Boolean = true,
+    tintColor: Color? = null,
+    rainbowCycle: Boolean = false,
 ): Modifier = copyWith(
+    borderRgba = when {
+        rainbowCycle -> Color.White.toArgb()
+        tintColor != null -> tintColor.copy(alpha = 1f).toArgb()
+        else -> borderRgba
+    },
     shaderId = IguanodonShaderMaterialId.ElectricJellyfish.id.toByte(),
     shaderP0 = if (darkTheme) 1.0f else 0.0f,
+    shaderP2 = when {
+        rainbowCycle -> 1.0f
+        tintColor != null -> 0.5f
+        else -> 0.0f
+    },
 )
+
+/**
+ * Applies the **Translucent Bioluminescent Jellyfish** layer (`ShaderMaterialId::TranslucentJellyfish = 21`):
+ * swimming translucent medusa bells, scalloped rims, glowing radial ribs, and sinuous trailing tentacles
+ * with strict `alpha == 0.0` in empty space so an existing Android system/live wallpaper shines through
+ * cleanly underneath desktop icons and widgets.
+ */
+fun Modifier.translucentJellyfishOverlay(
+    primaryColor: Color = Color(0xFF26F7FD),
+    secondaryColor: Color = Color(0xFF2E6BFF),
+    intensity: Float = 0.74f,
+    rainbowCycle: Boolean = false,
+): Modifier {
+    val clampedInt = intensity.coerceIn(0.10f, 1.0f)
+    return copyWith(
+        bgRgba = primaryColor.copy(alpha = clampedInt).toArgb(),
+        borderRgba = secondaryColor.copy(alpha = 1.0f).toArgb(),
+        shaderId = IguanodonShaderMaterialId.TranslucentJellyfish.id.toByte(),
+        shaderP0 = clampedInt,
+        shaderP1 = if (rainbowCycle) 1.0f else 0.0f,
+    )
+}
+
+fun Modifier.auroraLuminosity(
+    intensity: Float = 1.0f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.AuroraLuminosity.id.toByte(),
+    shaderP0 = intensity,
+)
+
+fun Modifier.globalRaindropsShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalRaindrops.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+fun Modifier.globalFogShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalFog.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+fun Modifier.globalRisingSmokeShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalRisingSmoke.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+fun Modifier.globalCandlelightShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalCandlelight.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+fun Modifier.polygonShape(
+    sides: Float,
+): Modifier = if (sides >= 5.5f) copyWith(shaderP2 = sides.coerceIn(5.5f, 24.0f)) else this
+
+fun Modifier.iconBorderEffect(
+    borderEffectCode: Int,
+    borderWidthDp: Float = 1.2f,
+    glowIntensity: Float = 0.75f,
+): Modifier = if (borderEffectCode in 1..6) {
+    val g = glowIntensity.coerceIn(0.08f, 1.0f)
+    val baseBorderCol = if (borderRgba != 0) Color(borderRgba) else Color.White
+    copyWith(
+        borderW = maxOf(borderW, borderWidthDp) * (0.48f + 0.52f * g),
+        borderRgba = baseBorderCol.copy(alpha = g).toArgb(),
+        shaderP3 = borderEffectCode.toFloat(),
+    )
+} else {
+    this
+}
 
 /**
  * Full-screen animated backdrop composable that renders gently pulsing, slowly drifting
@@ -1520,7 +1693,7 @@ fun PerfOverlay(modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "🦖 $nativeStatus • ${(frameMs * 100f).roundToInt() / 100f}ms • ${targetFps}Hz",
+                text = "Iguanodon $nativeStatus | ${(frameMs * 100f).roundToInt() / 100f}ms | ${targetFps}Hz",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Normal,
@@ -1694,20 +1867,21 @@ fun TextField(
     modifier: Modifier = Modifier,
 ) {
     val session = LocalIguanodonSession.current
+    val scheme = MaterialTheme.colorScheme
     val nodeId = remember { session?.allocateNodeId() ?: BenchNodeIds.TEXT_FIELD_INPUT.toLong() }
+    val textColorArgb = if (value.isEmpty()) scheme.onSurfaceVariant.copy(alpha = 0.78f).toArgb() else scheme.onSurface.toArgb()
     ComposeNode<IguanodonNode, IguanodonApplier>(
         factory = { IguanodonNode(nodeId = nodeId, nodeKind = NodeKinds.TEXT_FIELD) },
         update = {
-            set(value) { v ->
+            set(Triple(value, placeholder, textColorArgb)) { (v, ph, colArgb) ->
                 this.textValue = v
-                val txtCol = if (v.isEmpty()) 0xFF8C8698.toInt() else 0xFFF8F6FA.toInt()
                 session?.encoder?.encodeSetText(
                     nodeId = this.nodeId,
-                    colorRgba = txtCol,
+                    colorRgba = colArgb,
                     fontSizeSp = 14f,
                     fontWeight = FontWeight.Normal.weight,
                     maxLines = 1,
-                    text = v.ifEmpty { placeholder },
+                    text = v.ifEmpty { ph },
                 )
             }
             set(onValueChange) { cb ->
@@ -1745,4 +1919,58 @@ fun Image(
     ) {
         Text(text = contentDescription, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+}
+
+/**
+ * Hardware Vulkan multi-image texture-atlas composable (`DynamicImageAtlas` bound to `u_icon_atlas`,
+ * SPIR-V `ShaderMaterialId::IconAtlas = 15`).
+ *
+ * Syncs [rgbaBytes] (`width * height * 4` RGBA8888 pixels) across FFI only when [contentKey] changes,
+ * and evaluates anti-aliased superellipse SDF masking ([cornerRadius] + [shapeExponentP]), drop shadow,
+ * optional specular glass sheen ([sheenIntensity]), and optional border effects directly on the GPU.
+ */
+@Composable
+fun RgbaImage(
+    width: Int,
+    height: Int,
+    rgbaBytes: ByteArray,
+    contentKey: Any = rgbaBytes,
+    cornerRadius: Dp = 16.dp,
+    shapeExponentP: Float = 3.6f,
+    sheenIntensity: Float = 0.14f,
+    borderEffectCode: Int = 0,
+    modifier: Modifier = Modifier,
+    glowIntensity: Float = 0.75f,
+) {
+    val session = LocalIguanodonSession.current
+    val nodeId = remember { session?.allocateNodeId() ?: 0L }
+    val effBorderCode = if (borderEffectCode in 1..6) borderEffectCode.toFloat() else modifier.shaderP3
+    val clampedGlow = glowIntensity.coerceIn(0.08f, 1.15f)
+    val effMod = modifier.copyWith(
+        cornerRadiusDp = if (modifier.cornerRadiusDp > 0f) modifier.cornerRadiusDp else cornerRadius.value,
+        borderW = if (effBorderCode >= 0.5f) maxOf(modifier.borderW, 1.15f * (0.48f + 0.56f * clampedGlow)) else modifier.borderW,
+        shaderId = IguanodonShaderMaterialId.IconAtlas.id.toByte(),
+        shaderP0 = sheenIntensity.coerceIn(0f, 1f),
+        shaderP1 = shapeExponentP.coerceIn(1.0f, 24.0f),
+        shaderP2 = clampedGlow,
+        shaderP3 = effBorderCode,
+    )
+    ComposeNode<IguanodonNode, IguanodonApplier>(
+        factory = { IguanodonNode(nodeId = nodeId, nodeKind = NodeKinds.IMAGE) },
+        update = {
+            set(effMod) { mod ->
+                session?.syncModifierToNode(this, mod)
+            }
+            set(contentKey) { _ ->
+                if (width > 0 && height > 0 && rgbaBytes.size >= width * height * 4) {
+                    session?.encoder?.encodeSetImageBytes(
+                        nodeId = this.nodeId,
+                        width = width,
+                        height = height,
+                        rgbaBytes = rgbaBytes,
+                    )
+                }
+            }
+        },
+    )
 }

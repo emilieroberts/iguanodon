@@ -50,8 +50,9 @@ object FfiOpcodes {
     const val SET_POWER_MODE: Byte = 0x0C
     const val SET_RENDERER_BACKEND: Byte = 0x0D
     const val SET_FRAME_RATE_LIMIT: Byte = 0x0E
+    const val SET_BACKDROP_MODE: Byte = 0x0F
 
-    // Pure `compose.runtime` Applier Scene-Tree Opcodes (`0x10..0x1A`)
+    // Pure `compose.runtime` Applier Scene-Tree Opcodes (`0x10..0x1B`)
     const val INSERT_CHILD: Byte = 0x10
     const val MOVE_CHILDREN: Byte = 0x11
     const val SET_LAYOUT_STYLE: Byte = 0x12
@@ -63,6 +64,8 @@ object FfiOpcodes {
     const val SET_EVENT_MASK: Byte = 0x18
     const val REMOVE_CHILDREN: Byte = 0x19
     const val CLEAR_TREE: Byte = 0x1A
+    const val SET_NODE_TRANSFORM: Byte = 0x1B
+    const val SET_NODE_TRANSFORM_2: Byte = 0x1C
 }
 
 /**
@@ -259,6 +262,11 @@ class ByteBufferCommandEncoder {
     fun encodeSetFrameRateLimit(limit: IguanodonFrameRateLimit) {
         buffer.add(FfiOpcodes.SET_FRAME_RATE_LIMIT)
         buffer.add(limit.code)
+    }
+
+    fun encodeSetBackdropMode(transparent: Boolean) {
+        buffer.add(FfiOpcodes.SET_BACKDROP_MODE)
+        buffer.add(if (transparent) 1 else 0)
     }
 
     fun encodeSetLabelText(nodeId: Int, text: String) {
@@ -459,6 +467,30 @@ class ByteBufferCommandEncoder {
         writeIntLe(mask)
     }
 
+    fun encodeSetNodeTransform(
+        nodeId: Long,
+        offsetX: Float,
+        offsetY: Float,
+        scaleX: Float,
+        scaleY: Float,
+        opacity: Float,
+        rotYRad: Float = 0f,
+        rotZRad: Float = 0f,
+    ) {
+        val hasRotZ = kotlin.math.abs(rotZRad) >= 1e-5f
+        buffer.add(if (hasRotZ) FfiOpcodes.SET_NODE_TRANSFORM_2 else FfiOpcodes.SET_NODE_TRANSFORM)
+        writeLongLe(nodeId)
+        writeFloatLe(offsetX)
+        writeFloatLe(offsetY)
+        writeFloatLe(scaleX)
+        writeFloatLe(scaleY)
+        writeFloatLe(opacity)
+        writeFloatLe(rotYRad)
+        if (hasRotZ) {
+            writeFloatLe(rotZRad)
+        }
+    }
+
     fun isEmpty(): Boolean = buffer.isEmpty()
 
     fun toByteArrayAndClear(): ByteArray {
@@ -513,6 +545,10 @@ class IguanodonNode(
     var onScrollDelta: ((Float, Float) -> Unit)? = null
     var onTextChange: ((String) -> Unit)? = null
     var textValue: String = ""
+    var hadVisualStyle: Boolean = false
+    var hadShaderEffect: Boolean = false
+    var hadTransform: Boolean = false
+    var hadEventMask: Boolean = false
 }
 
 /**
@@ -622,7 +658,7 @@ class IguanodonApplier(
  */
 class IguanodonCompositionHost(
     val session: IguanodonSession,
-    parentContext: CoroutineContext = kotlinx.coroutines.Dispatchers.Default,
+    parentContext: CoroutineContext = kotlinx.coroutines.Dispatchers.Unconfined,
 ) {
     val frameClock = BroadcastFrameClock()
     private val job = Job()

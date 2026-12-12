@@ -21,9 +21,9 @@
 use iguanodon_core::NodeId;
 use iguanodon_theme::{ThemeId, ThemeMode};
 use iguanodon_widgets::{
-    bench_nodes, ApplierImagePayload, ApplierLayoutStyle, ApplierShaderEffect, ApplierTextPayload,
-    ApplierVisualStyle, FrameRateLimit, IguanodonTestHarness, PowerMode, RendererBackend,
-    ReverseEventType, ReverseUiEvent,
+    bench_nodes, ApplierImagePayload, ApplierLayoutStyle, ApplierNodeTransform,
+    ApplierShaderEffect, ApplierTextPayload, ApplierVisualStyle, FrameRateLimit,
+    IguanodonTestHarness, PowerMode, RendererBackend, ReverseEventType, ReverseUiEvent,
 };
 use std::slice;
 
@@ -45,8 +45,9 @@ pub enum FfiOpcode {
     SetPowerMode = 0x0C,
     SetRendererBackend = 0x0D,
     SetFrameRateLimit = 0x0E,
+    SetBackdropMode = 0x0F,
 
-    // Pure `compose.runtime` Applier Scene-Tree Opcodes (`0x10..0x1A`)
+    // Pure `compose.runtime` Applier Scene-Tree Opcodes (`0x10..0x1B`)
     InsertChild = 0x10,
     MoveChildren = 0x11,
     SetLayoutStyle = 0x12,
@@ -58,6 +59,8 @@ pub enum FfiOpcode {
     SetEventMask = 0x18,
     RemoveChildren = 0x19,
     ClearTree = 0x1A,
+    SetNodeTransform = 0x1B,
+    SetNodeTransform2 = 0x1C,
 }
 
 /// High-level command representation decoded from the flat binary FFI buffer.
@@ -68,6 +71,9 @@ pub enum DecodedCommand {
     SetPowerMode(PowerMode),
     SetRendererBackend(RendererBackend),
     SetFrameRateLimit(FrameRateLimit),
+    SetBackdropMode {
+        transparent: bool,
+    },
     SetLabelText {
         node_id: u32,
         text: String,
@@ -146,6 +152,10 @@ pub enum DecodedCommand {
         count: u32,
     },
     ClearTree,
+    SetNodeTransform {
+        node_id: u64,
+        transform: ApplierNodeTransform,
+    },
 }
 
 /// Zero-copy binary buffer encoder (mirrors Kotlin Multiplatform `ByteBufferCommandEncoder`).
@@ -188,6 +198,11 @@ impl BinaryCommandEncoder {
     pub fn encode_set_frame_rate_limit(&mut self, limit: FrameRateLimit) {
         self.bytes.push(FfiOpcode::SetFrameRateLimit as u8);
         self.bytes.push(limit as u8);
+    }
+
+    pub fn encode_set_backdrop_mode(&mut self, transparent: bool) {
+        self.bytes.push(FfiOpcode::SetBackdropMode as u8);
+        self.bytes.push(u8::from(transparent));
     }
 
     pub fn encode_set_label_text(&mut self, node_id: u32, text: &str) {
@@ -341,6 +356,35 @@ impl BinaryCommandEncoder {
 
     pub fn encode_clear_tree(&mut self) {
         self.bytes.push(FfiOpcode::ClearTree as u8);
+    }
+
+    pub fn encode_set_node_transform(
+        &mut self,
+        node_id: u64,
+        transform: &ApplierNodeTransform,
+    ) {
+        if transform.rot_z_rad.abs() >= 1e-6 {
+            self.bytes.push(FfiOpcode::SetNodeTransform2 as u8);
+        } else {
+            self.bytes.push(FfiOpcode::SetNodeTransform as u8);
+        }
+        self.bytes.extend_from_slice(&node_id.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&transform.offset_x.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&transform.offset_y.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&transform.scale_x.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&transform.scale_y.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&transform.opacity.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&transform.rot_y_rad.to_le_bytes());
+        if transform.rot_z_rad.abs() >= 1e-6 {
+            self.bytes
+                .extend_from_slice(&transform.rot_z_rad.to_le_bytes());
+        }
     }
 
     fn write_str(&mut self, s: &str) {
@@ -500,6 +544,10 @@ pub fn decode_command_buffer(buf: &[u8]) -> Result<Vec<DecodedCommand>, DecodeEr
             x if x == FfiOpcode::SetFrameRateLimit as u8 => {
                 let limit = FrameRateLimit::from_u8(read_u8(&mut cursor)?);
                 cmds.push(DecodedCommand::SetFrameRateLimit(limit));
+            }
+            x if x == FfiOpcode::SetBackdropMode as u8 => {
+                let transparent = read_u8(&mut cursor)? != 0;
+                cmds.push(DecodedCommand::SetBackdropMode { transparent });
             }
             x if x == FfiOpcode::InsertChild as u8 => {
                 let parent_id = read_u64(&mut cursor)?;
@@ -661,6 +709,32 @@ pub fn decode_command_buffer(buf: &[u8]) -> Result<Vec<DecodedCommand>, DecodeEr
             x if x == FfiOpcode::ClearTree as u8 => {
                 cmds.push(DecodedCommand::ClearTree);
             }
+            x if x == FfiOpcode::SetNodeTransform as u8 || x == FfiOpcode::SetNodeTransform2 as u8 => {
+                let node_id = read_u64(&mut cursor)?;
+                let offset_x = read_f32(&mut cursor)?;
+                let offset_y = read_f32(&mut cursor)?;
+                let scale_x = read_f32(&mut cursor)?;
+                let scale_y = read_f32(&mut cursor)?;
+                let opacity = read_f32(&mut cursor)?;
+                let rot_y_rad = read_f32(&mut cursor)?;
+                let rot_z_rad = if x == FfiOpcode::SetNodeTransform2 as u8 {
+                    read_f32(&mut cursor)?
+                } else {
+                    0.0
+                };
+                cmds.push(DecodedCommand::SetNodeTransform {
+                    node_id,
+                    transform: ApplierNodeTransform {
+                        offset_x,
+                        offset_y,
+                        scale_x,
+                        scale_y,
+                        opacity,
+                        rot_y_rad,
+                        rot_z_rad,
+                    },
+                });
+            }
             other => return Err(DecodeError::UnknownOpcode(other)),
         }
     }
@@ -684,6 +758,10 @@ pub fn apply_commands_to_harness(
             DecodedCommand::SetPowerMode(p) => harness.app.set_power_mode(p),
             DecodedCommand::SetRendererBackend(b) => harness.app.set_renderer_backend(b),
             DecodedCommand::SetFrameRateLimit(l) => harness.app.set_frame_rate_limit(l),
+            DecodedCommand::SetBackdropMode { transparent } => {
+                harness.applier_scene.transparent_backdrop = transparent;
+                harness.vk.set_translucent_swapchain(transparent);
+            }
             DecodedCommand::SetLabelText { node_id, text } => {
                 if node_id == bench_nodes::HEADLINE_LABEL.index {
                     harness.app.headline_text = text;
@@ -771,7 +849,7 @@ pub fn apply_commands_to_harness(
                 harness.applier_scene.ensure_node(node_id, 0).text = Some(payload);
             }
             DecodedCommand::SetImageBytes { node_id, payload } => {
-                if payload.width > 0 && payload.height > 0 {
+                if node_id < 100 && payload.width > 0 && payload.height > 0 {
                     harness
                         .vk
                         .register_texture(iguanodon_widgets::GpuImageTexture {
@@ -781,7 +859,7 @@ pub fn apply_commands_to_harness(
                             pixels_rgba8: payload.rgba_bytes.clone(),
                         });
                 }
-                harness.applier_scene.ensure_node(node_id, 0).image = Some(payload);
+                harness.applier_scene.set_node_image(node_id, payload);
             }
             DecodedCommand::SetScrollState {
                 node_id,
@@ -809,6 +887,10 @@ pub fn apply_commands_to_harness(
             }
             DecodedCommand::ClearTree => {
                 harness.applier_scene.clear();
+                applier_tree_dirty = true;
+            }
+            DecodedCommand::SetNodeTransform { node_id, transform } => {
+                harness.applier_scene.ensure_node(node_id, 0).transform = transform;
                 applier_tree_dirty = true;
             }
         }
@@ -971,6 +1053,15 @@ pub unsafe extern "C" fn iguanodon_pointer_up(
 /// # Safety
 /// `engine_ptr` must be a valid pointer returned by `iguanodon_engine_create`.
 #[no_mangle]
+pub unsafe extern "C" fn iguanodon_pointer_cancel(engine_ptr: *mut IguanodonTestHarness) {
+    if !engine_ptr.is_null() {
+        (*engine_ptr).on_pointer_cancel();
+    }
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by `iguanodon_engine_create`.
+#[no_mangle]
 pub unsafe extern "C" fn iguanodon_scroll_wheel(
     engine_ptr: *mut IguanodonTestHarness,
     x: f32,
@@ -979,6 +1070,21 @@ pub unsafe extern "C" fn iguanodon_scroll_wheel(
 ) {
     if !engine_ptr.is_null() {
         (*engine_ptr).on_scroll_wheel(iguanodon_core::Point::new(x, y), delta_y);
+    }
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by `iguanodon_engine_create`.
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_scroll_2d(
+    engine_ptr: *mut IguanodonTestHarness,
+    x: f32,
+    y: f32,
+    delta_x: f32,
+    delta_y: f32,
+) {
+    if !engine_ptr.is_null() {
+        (*engine_ptr).on_scroll_2d(iguanodon_core::Point::new(x, y), delta_x, delta_y);
     }
 }
 
@@ -1367,6 +1473,17 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
 /// # Safety
 /// `handle` must be a valid engine handle returned by `nativeCreate`.
 #[no_mangle]
+pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nativePointerCancel(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    handle: i64,
+) {
+    iguanodon_pointer_cancel((handle as usize) as *mut IguanodonTestHarness);
+}
+
+/// # Safety
+/// `handle` must be a valid engine handle returned by `nativeCreate`.
+#[no_mangle]
 pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nativeScroll(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
@@ -1376,6 +1493,27 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
     delta_y: f32,
 ) {
     iguanodon_scroll_wheel((handle as usize) as *mut IguanodonTestHarness, x, y, delta_y);
+}
+
+/// # Safety
+/// `handle` must be a valid engine handle returned by `nativeCreate`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nativeScroll2D(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    handle: i64,
+    x: f32,
+    y: f32,
+    delta_x: f32,
+    delta_y: f32,
+) {
+    iguanodon_scroll_2d(
+        (handle as usize) as *mut IguanodonTestHarness,
+        x,
+        y,
+        delta_x,
+        delta_y,
+    );
 }
 
 /// # Safety
@@ -1422,6 +1560,39 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
     )
 }
 
+fn android_window_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+unsafe fn release_tracked_android_window_for_handle(handle_key: usize) {
+    let prev_anw = android_window_registry()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&handle_key))
+        .unwrap_or(0);
+    if prev_anw != 0 {
+        extern "C" {
+            fn dlopen(filename: *const i8, flags: i32) -> *mut std::ffi::c_void;
+            fn dlsym(
+                handle: *mut std::ffi::c_void,
+                symbol: *const i8,
+            ) -> *mut std::ffi::c_void;
+        }
+        let lib = dlopen(b"libandroid.so\0".as_ptr() as *const i8, 2);
+        if !lib.is_null() {
+            let release_sym = dlsym(lib, b"ANativeWindow_release\0".as_ptr() as *const i8);
+            if !release_sym.is_null() {
+                let release_fn: unsafe extern "C" fn(*mut std::ffi::c_void) =
+                    std::mem::transmute(release_sym);
+                release_fn(prev_anw as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
 /// Attaches an `android.view.Surface` (`jobject`) directly to the hardware Vulkan `VkSwapchainKHR`
 /// via `ANativeWindow_fromSurface` (`libandroid.so`), or detaches the swapchain when `jsurface` is null.
 ///
@@ -1436,17 +1607,20 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
     width: i32,
     height: i32,
 ) -> u8 {
-    use std::sync::atomic::{AtomicPtr, Ordering};
-    static ACTIVE_ANW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-
     if handle == 0 {
         return 0;
     }
-    let harness = &mut *((handle as usize) as *mut IguanodonTestHarness);
+    let handle_key = handle as usize;
+    let harness = &mut *(handle_key as *mut IguanodonTestHarness);
+    // Always wait for GPU idle & destroy swapchain/VkSurfaceKHR BEFORE releasing the previous ANativeWindow!
     harness.vk.detach_surface();
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
+        release_tracked_android_window_for_handle(handle_key);
+        if jsurface.is_null() || width <= 0 || height <= 0 {
+            return 0;
+        }
         extern "C" {
             fn dlopen(filename: *const i8, flags: i32) -> *mut std::ffi::c_void;
             fn dlsym(
@@ -1456,18 +1630,6 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
         }
         let lib = dlopen(b"libandroid.so\0".as_ptr() as *const i8, 2);
         if !lib.is_null() {
-            let prev_anw = ACTIVE_ANW.swap(std::ptr::null_mut(), Ordering::SeqCst);
-            if !prev_anw.is_null() {
-                let release_sym = dlsym(lib, b"ANativeWindow_release\0".as_ptr() as *const i8);
-                if !release_sym.is_null() {
-                    let release_fn: unsafe extern "C" fn(*mut std::ffi::c_void) =
-                        std::mem::transmute(release_sym);
-                    release_fn(prev_anw);
-                }
-            }
-            if jsurface.is_null() || width <= 0 || height <= 0 {
-                return 0;
-            }
             let from_surface_sym = dlsym(
                 lib,
                 b"ANativeWindow_fromSurface\0".as_ptr() as *const i8,
@@ -1488,15 +1650,27 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
                             i32,
                             i32,
                         ) -> i32 = std::mem::transmute(set_geom_sym);
-                        let _ = set_geom(anw, width, height, 0);
+                        // WINDOW_FORMAT_RGBA_8888 = 1 enables per-pixel alpha over Android's system wallpaper
+                        let anw_fmt = if (*harness).vk.translucent_swapchain {
+                            1
+                        } else {
+                            0
+                        };
+                        let _ = set_geom(anw, width, height, anw_fmt);
                     }
-                    ACTIVE_ANW.store(anw, Ordering::SeqCst);
+                    if let Ok(mut map) = android_window_registry().lock() {
+                        map.insert(handle_key, anw as usize);
+                    }
                     let ok = iguanodon_attach_android_surface(
                         harness,
                         anw,
                         width as u32,
                         height as u32,
                     );
+                    if !ok {
+                        harness.vk.detach_surface();
+                        release_tracked_android_window_for_handle(handle_key);
+                    }
                     return if ok { 1 } else { 0 };
                 }
             }
@@ -1648,6 +1822,22 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
     written as i32
 }
 
+/// Parks the Vulkan GPU queue completely idle (used when screen turns off for zero power consumption).
+///
+/// # Safety
+/// `handle` must be a valid engine handle returned by `nativeCreate` or `0`.
+#[no_mangle]
+pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nativeWaitIdle(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    handle: i64,
+) {
+    if handle != 0 {
+        let harness = &*((handle as usize) as *const IguanodonTestHarness);
+        harness.vk.wait_idle();
+    }
+}
+
 /// # Safety
 /// `handle` must be a valid engine handle returned by `nativeCreate`.
 #[no_mangle]
@@ -1656,7 +1846,16 @@ pub unsafe extern "C" fn Java_iguanodon_compose_bridge_IguanodonNativeBridge_nat
     _class: *mut std::ffi::c_void,
     handle: i64,
 ) {
-    iguanodon_engine_destroy((handle as usize) as *mut IguanodonTestHarness);
+    if handle != 0 {
+        let handle_key = handle as usize;
+        let harness = &mut *(handle_key as *mut IguanodonTestHarness);
+        harness.vk.detach_surface();
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            release_tracked_android_window_for_handle(handle_key);
+        }
+        iguanodon_engine_destroy(handle_key as *mut IguanodonTestHarness);
+    }
 }
 
 #[cfg(test)]
@@ -1925,5 +2124,242 @@ mod tests {
                 handle,
             );
         }
+    }
+
+    #[test]
+    fn test_dynamic_icon_atlas_translucent_backdrop_and_node_transforms() {
+        let mut encoder = BinaryCommandEncoder::new();
+        encoder.encode_set_backdrop_mode(true);
+        encoder.encode_insert_child(1, 0, 200, 3); // Page Box
+        encoder.encode_insert_child(200, 0, 201, 8); // App Icon A
+        encoder.encode_insert_child(200, 1, 202, 8); // App Icon B (distinct)
+        encoder.encode_insert_child(200, 2, 203, 8); // App Icon A duplicate (should deduplicate!)
+        encoder.encode_set_layout_style(
+            200,
+            &ApplierLayoutStyle {
+                flex_dir: 1,
+                width: 400.0,
+                height: 120.0,
+                gap: 16.0,
+                ..Default::default()
+            },
+        );
+        for id in [201_u64, 202, 203] {
+            encoder.encode_set_layout_style(
+                id,
+                &ApplierLayoutStyle {
+                    width: 64.0,
+                    height: 64.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let icon_a = vec![240_u8, 60, 90, 255].repeat(16 * 16);
+        let icon_b = vec![40_u8, 190, 250, 255].repeat(16 * 16);
+        encoder.encode_set_image_bytes(201, 16, 16, &icon_a);
+        encoder.encode_set_image_bytes(202, 16, 16, &icon_b);
+        encoder.encode_set_image_bytes(203, 16, 16, &icon_a);
+        encoder.encode_set_node_transform(
+            200,
+            &ApplierNodeTransform {
+                offset_x: 42.0,
+                offset_y: 18.0,
+                scale_x: 0.9,
+                scale_y: 0.9,
+                opacity: 0.85,
+                rot_y_rad: 0.0,
+                rot_z_rad: -0.35,
+            },
+        );
+
+        let mut harness = IguanodonTestHarness::new(600.0, 400.0);
+        let applied = apply_commands_to_harness(&mut harness, &encoder.bytes).unwrap();
+        assert_eq!(applied, 13);
+        assert!(harness.applier_scene.transparent_backdrop);
+        assert!(harness.vk.translucent_swapchain);
+        // Icon 201 and 203 share identical bytes so DynamicImageAtlas holds exactly 2 unique entries
+        assert_eq!(harness.applier_scene.image_atlas.entries.len(), 2);
+
+        let page_bounds = harness.applier_scene.nodes.get(&200).unwrap().bounds;
+        assert!((page_bounds.width - 360.0).abs() < 0.5);
+        assert!(page_bounds.x > 40.0);
+
+        let sample = harness.render_frame_rgba(1.0 / 120.0, 320, 200);
+        assert!(sample.materialized_nodes >= 3);
+        // Corner pixel (0,0) outside the translated page box should have alpha == 0 in translucent backdrop mode!
+        assert_eq!(harness.framebuffer_rgba[3], 0);
+    }
+
+    #[test]
+    fn test_applier_touch_cancel_overlay_blocking_and_intrinsic_layout() {
+        let mut encoder = BinaryCommandEncoder::new();
+        // Background Home cell (300) with LONG_CLICK + CLICK
+        encoder.encode_insert_child(1, 0, 300, 3);
+        encoder.encode_set_layout_style(
+            300,
+            &ApplierLayoutStyle {
+                flex_dir: 2,
+                width: 468.0,
+                height: 1042.0,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_visual_style(
+            300,
+            &ApplierVisualStyle {
+                bg_rgba: 0x20101418,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_event_mask(300, event_mask::CLICK | event_mask::LONG_CLICK);
+
+        // Foreground Overlay Scrim Box (400, BottomCenter align = 7) with CLICK only -> modal card Column (410) -> header Row (420)
+        encoder.encode_insert_child(1, 1, 400, 3);
+        encoder.encode_set_layout_style(
+            400,
+            &ApplierLayoutStyle {
+                flex_dir: 2,
+                align: 7, // BottomCenter
+                pad_l: 20.0,
+                pad_t: 20.0,
+                pad_r: 20.0,
+                pad_b: 20.0,
+                width: 468.0,
+                height: 1042.0,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_visual_style(
+            400,
+            &ApplierVisualStyle {
+                bg_rgba: 0x80000000,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_event_mask(400, event_mask::CLICK);
+
+        // Wrap-content modal Column (410) inside Box (400)
+        encoder.encode_insert_child(400, 0, 410, 2);
+        encoder.encode_set_layout_style(
+            410,
+            &ApplierLayoutStyle {
+                flex_dir: 0,
+                pad_l: 16.0,
+                pad_t: 16.0,
+                pad_r: 16.0,
+                pad_b: 16.0,
+                gap: 8.0,
+                max_w: 1200.0,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_visual_style(
+            410,
+            &ApplierVisualStyle {
+                bg_rgba: 0xEE1A2230,
+                corner_radius: 24.0,
+                ..Default::default()
+            },
+        );
+
+        // Header Row (420) with weighted Search TextField (421, weight = 1.0) + intrinsic Close Pill (422, width = 0)
+        encoder.encode_insert_child(410, 0, 420, 1);
+        encoder.encode_set_layout_style(
+            420,
+            &ApplierLayoutStyle {
+                flex_dir: 1,
+                align: 1,
+                gap: 8.0,
+                height: 52.0,
+                max_w: 1200.0,
+                ..Default::default()
+            },
+        );
+        encoder.encode_insert_child(420, 0, 421, 7);
+        encoder.encode_set_layout_style(
+            421,
+            &ApplierLayoutStyle {
+                height: 48.0,
+                weight: 1.0,
+                min_w: 48.0,
+                max_w: 1200.0,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_text(
+            421,
+            &ApplierTextPayload {
+                color_rgba: 0xFFFFFFFF,
+                font_size_sp: 14.0,
+                font_weight: 400,
+                max_lines: 1,
+                text: "Search apps...".into(),
+            },
+        );
+        encoder.encode_set_event_mask(421, event_mask::TEXT_INPUT);
+
+        encoder.encode_insert_child(420, 1, 422, 5);
+        encoder.encode_set_layout_style(
+            422,
+            &ApplierLayoutStyle {
+                flex_dir: 1,
+                pad_l: 14.0,
+                pad_r: 14.0,
+                height: 48.0,
+                min_w: 52.0,
+                max_w: 400.0,
+                ..Default::default()
+            },
+        );
+        encoder.encode_set_text(
+            422,
+            &ApplierTextPayload {
+                color_rgba: 0xFFFFFFFF,
+                font_size_sp: 13.0,
+                font_weight: 700,
+                max_lines: 1,
+                text: "Close".into(),
+            },
+        );
+        encoder.encode_set_event_mask(422, event_mask::CLICK);
+
+        let mut harness = IguanodonTestHarness::new(468.0, 1042.0);
+        apply_commands_to_harness(&mut harness, &encoder.bytes).unwrap();
+
+        // 1. Wrap-content modal Column (410) must NOT stretch to full 1002dp height, and sits near bottom
+        let card_b = harness.applier_scene.nodes.get(&410).unwrap().bounds;
+        assert!(card_b.height < 160.0 && card_b.height >= 80.0);
+        assert!(card_b.y > 850.0);
+
+        // 2. Close button (422) must remain completely inside header Row (420), NOT pushed off right edge!
+        let row_b = harness.applier_scene.nodes.get(&420).unwrap().bounds;
+        let close_b = harness.applier_scene.nodes.get(&422).unwrap().bounds;
+        assert!(close_b.width >= 52.0);
+        assert!(close_b.x + close_b.width <= row_b.x + row_b.width + 1.0);
+
+        // 3. Long-pressing outside the modal card on scrim (100, 100) must be blocked by scrim (400)
+        // and must NOT leak through to background Home cell (300) or emit any event!
+        harness.pending_reverse_events.clear();
+        harness.on_pointer_down(iguanodon_core::Point::new(100.0, 100.0), true);
+        assert!(harness.pending_reverse_events.is_empty());
+
+        // 4. Touching Close button (ACTION_DOWN) must NOT emit premature Click, and on_pointer_cancel suppresses Click!
+        let close_pt = iguanodon_core::Point::new(
+            close_b.x + close_b.width * 0.5,
+            close_b.y + close_b.height * 0.5,
+        );
+        harness.on_pointer_down(close_pt, false);
+        assert!(harness.pending_reverse_events.is_empty());
+        harness.on_pointer_cancel();
+        harness.on_pointer_up(close_pt);
+        assert!(harness.pending_reverse_events.is_empty());
+
+        // 5. Genuine tap (down + up without cancel) on Close button emits exactly one Click on node 422!
+        harness.on_pointer_down(close_pt, false);
+        harness.on_pointer_up(close_pt);
+        assert_eq!(harness.pending_reverse_events.len(), 1);
+        assert_eq!(harness.pending_reverse_events[0].event_type, ReverseEventType::Click);
+        assert_eq!(harness.pending_reverse_events[0].node_id, 422);
     }
 }

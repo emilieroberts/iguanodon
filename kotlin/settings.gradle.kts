@@ -29,6 +29,11 @@ pluginManagement {
                 "org.jetbrains.kotlin.android" -> {
                     useModule("org.jetbrains.kotlin:kotlin-gradle-plugin:${requested.version}")
                 }
+                "com.android.application",
+                "com.android.library",
+                "com.android.kotlin.multiplatform.library" -> {
+                    useModule("com.android.tools.build:gradle:${requested.version}")
+                }
             }
         }
     }
