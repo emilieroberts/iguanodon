@@ -54,7 +54,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true // replaces android:extractNativeLibs="true" (disallowed in the manifest by AGP 9)
         }
     }
 }
