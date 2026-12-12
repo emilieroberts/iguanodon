@@ -362,6 +362,33 @@ impl RendererBackend {
     }
 }
 
+/// Full-screen, touch-transparent effect overlays selectable in the benchmark app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenFx {
+    #[default]
+    Off,
+    RainDrops,
+    MonarchButterflies,
+}
+
+impl ScreenFx {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::RainDrops,
+            Self::RainDrops => Self::MonarchButterflies,
+            Self::MonarchButterflies => Self::Off,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::RainDrops => "Rain Drops",
+            Self::MonarchButterflies => "Monarchs",
+        }
+    }
+}
+
 /// Canonical Node IDs for the Standard Benchmark Sample App so both unit tests,
 /// FFI bridges, and user interactions can address widgets deterministically.
 pub mod bench_nodes {
@@ -383,6 +410,8 @@ pub mod bench_nodes {
     pub const FIRE_SHADER_BTN: NodeId = NodeId::from_raw(13);
     pub const POWER_BTN: NodeId = NodeId::from_raw(14);
     pub const RENDERER_BTN: NodeId = NodeId::from_raw(15);
+    /// Cycles the global screen effect overlay (Off -> Rain Drops -> Monarch Butterflies).
+    pub const SCREEN_FX_BTN: NodeId = NodeId::from_raw(16);
 
     // 3. Scrollable Text
     pub const SCROLLABLE_TEXT: NodeId = NodeId::from_raw(20);
@@ -442,6 +471,8 @@ pub struct StandardBenchmarkApp {
     pub status_label_text: String,
     pub button_click_count: u32,
     pub fire_shader_enabled: bool,
+    /// Active full-screen effect overlay (`ScreenFx`), cycled by `SCREEN_FX_BTN` / the context menu.
+    pub screen_fx: ScreenFx,
     pub button_press_spring: SpringValue,
     pub button_jello_spring: SpringValue,
     pub shader_btn_jello_spring: SpringValue,
@@ -545,6 +576,7 @@ impl StandardBenchmarkApp {
             status_label_text: "Ready (Iguanodon Crimson Jellyfish)".to_string(),
             button_click_count: 0,
             fire_shader_enabled: true,
+            screen_fx: ScreenFx::Off,
             button_press_spring: SpringValue::new(0.0, theme.motion.fast_spatial),
             button_jello_spring: SpringValue::new(0.0, SpringSpec::new(0.24, 680.0)),
             shader_btn_jello_spring: SpringValue::new(0.0, SpringSpec::new(0.24, 680.0)),
@@ -915,6 +947,14 @@ impl StandardBenchmarkApp {
                 },
             );
             self.layout.set_style(
+                SCREEN_FX_BTN,
+                LayoutStyle {
+                    width: Dimension::Fill(1.0),
+                    height: Dimension::Px(btn_h),
+                    ..Default::default()
+                },
+            );
+            self.layout.set_style(
                 EDIT_TEXT_FIELD,
                 LayoutStyle {
                     width: Dimension::Fill(1.0),
@@ -960,6 +1000,7 @@ impl StandardBenchmarkApp {
                     STATUS_LABEL,
                     PRIMARY_BTN,
                     FIRE_SHADER_BTN,
+                    SCREEN_FX_BTN,
                     EDIT_TEXT_FIELD,
                     PROGRESS_DETERMINATE,
                     PROGRESS_INDETERMINATE,
@@ -1210,6 +1251,14 @@ impl StandardBenchmarkApp {
                 },
             );
             self.layout.set_style(
+                SCREEN_FX_BTN,
+                LayoutStyle {
+                    width: Dimension::Fill(1.0),
+                    height: Dimension::Px(btn_h),
+                    ..Default::default()
+                },
+            );
+            self.layout.set_style(
                 EDIT_TEXT_FIELD,
                 LayoutStyle {
                     width: Dimension::Fill(1.0),
@@ -1256,6 +1305,7 @@ impl StandardBenchmarkApp {
                     STATUS_LABEL,
                     PRIMARY_BTN,
                     FIRE_SHADER_BTN,
+                    SCREEN_FX_BTN,
                     EDIT_TEXT_FIELD,
                     PROGRESS_DETERMINATE,
                     PROGRESS_INDETERMINATE,
@@ -1718,6 +1768,31 @@ impl StandardBenchmarkApp {
                 ],
             });
             push_rising_smoke_plume(&mut out, FIRE_SHADER_BTN, btn_rect, th.shapes.radius_md);
+        }
+
+        // Screen FX button (cycles the full-screen Rain Drops / Monarch Butterflies overlay)
+        if let Some(r) = self.layout.bounds(SCREEN_FX_BTN) {
+            let fx_on = self.screen_fx != ScreenFx::Off;
+            let btn_rect = if is_compose_ui {
+                r.to_array()
+            } else {
+                Self::apply_jello_wobble(r, self.shader_btn_jello_spring.value)
+            };
+            out.push(SdfPrimitiveInstance {
+                rect: btn_rect,
+                corner_radii: [th.shapes.radius_md; 4],
+                clip_rect: full_clip,
+                fill_color_start: th.colors.primary_container.with_alpha(btn_alpha).to_array(),
+                fill_color_end: th.colors.secondary.with_alpha(btn_alpha).to_array(),
+                border_color: th.colors.accent_glow.to_array(),
+                shadow_color: [0.0, 0.0, 0.0, 0.3],
+                params: [
+                    if fx_on { 1.8 } else { 1.2 },
+                    8.0,
+                    p,
+                    pack_material_and_border(subtle_glass_mat, BorderShaderEffect::None),
+                ],
+            });
         }
 
         // 3. Scrollable Text + Scrollbar Track & Thumb (with Gentle Smoke Border & overspring offset)
@@ -2422,6 +2497,7 @@ impl StandardBenchmarkApp {
 
         out.extend_from_slice(&base_widgets);
         self.append_text_glyph_instances(&mut out);
+        self.append_screen_fx_instances(&mut out);
 
         if !overlay_widgets.is_empty() {
             out.extend_from_slice(&overlay_widgets);
@@ -2429,6 +2505,55 @@ impl StandardBenchmarkApp {
         }
 
         (out, materialized_nodes)
+    }
+
+    /// Appends the active full-screen, touch-transparent effect overlay (`ScreenFx`) above all
+    /// widgets and text so the rain refracts them and butterflies can perch on icons & buttons.
+    pub fn append_screen_fx_instances(&self, out: &mut Vec<SdfPrimitiveInstance>) {
+        if self.screen_fx == ScreenFx::Off || self.renderer_backend == RendererBackend::ComposeUi {
+            return;
+        }
+        let full = [
+            0.0,
+            0.0,
+            self.viewport.width.max(1.0),
+            self.viewport.height.max(1.0),
+        ];
+        let mut inst = SdfPrimitiveInstance {
+            rect: full,
+            corner_radii: [0.0; 4],
+            clip_rect: full,
+            fill_color_start: [1.0, 1.0, 1.0, 0.85],
+            fill_color_end: [0.55, 0.6, 1.0, 2.0],
+            border_color: [0.0; 4],
+            shadow_color: [0.0; 4],
+            params: [0.0, 0.0, 2.0, 0.0],
+        };
+        match self.screen_fx {
+            ScreenFx::Off => {}
+            ScreenFx::RainDrops => {
+                inst.fill_color_end = [0.55, 0.6, 1.0, 2.0];
+                inst.params[3] = ShaderMaterialId::GlobalRaindrops as u32 as f32;
+                out.push(inst);
+            }
+            ScreenFx::MonarchButterflies => {
+                use iguanodon_shaders::monarch;
+                let params = monarch::MonarchParams {
+                    intensity: 0.9,
+                    density: 0.55,
+                    variation: 0.6,
+                    size_scale: 1.0,
+                };
+                let perches = monarch::select_perches(out, full, params.density, self.time_sec);
+                let records = monarch::pose_instances(full, self.time_sec, params, &perches);
+                inst.fill_color_start[3] = params.intensity;
+                inst.fill_color_end = [params.density, params.variation, params.size_scale, 2.0];
+                inst.shadow_color = [records.len() as f32, monarch::POSE_MAGIC, 0.0, 0.0];
+                inst.params[3] = ShaderMaterialId::GlobalMonarchButterflies as u32 as f32;
+                out.extend(records);
+                out.push(inst);
+            }
+        }
     }
 
     /// Appends GPU `GlyphAtlas` quad instances for all 11 components in the benchmark app.
@@ -2569,6 +2694,17 @@ impl StandardBenchmarkApp {
                 out,
                 Point::new(r.x + 14.0, r.y + (r.height - 21.0) * 0.5),
                 txt,
+                on_surf,
+                r,
+                false,
+            );
+        }
+        if let Some(r) = self.layout.bounds(SCREEN_FX_BTN) {
+            let txt = format!("Screen FX: {} [Click]", self.screen_fx.name());
+            push_gpu_text_glyphs(
+                out,
+                Point::new(r.x + 14.0, r.y + (r.height - 21.0) * 0.5),
+                &txt,
                 on_surf,
                 r,
                 false,
@@ -3042,6 +3178,18 @@ impl StandardBenchmarkApp {
                 fb_h,
                 Point::new(r.x + 14.0, r.y + (r.height - 21.0) * 0.5),
                 txt,
+                on_surf,
+                r,
+            );
+        }
+        if let Some(r) = self.layout.bounds(SCREEN_FX_BTN) {
+            let txt = format!("Screen FX: {} [Click]", self.screen_fx.name());
+            draw_text_rgba(
+                fb_rgba,
+                fb_w,
+                fb_h,
+                Point::new(r.x + 14.0, r.y + (r.height - 21.0) * 0.5),
+                &txt,
                 on_surf,
                 r,
             );
@@ -5380,6 +5528,13 @@ impl IguanodonTestHarness {
                 self.app.button_smoke_spring.value = 1.0;
                 self.app.button_smoke_spring.set_target(0.0);
             }
+            SCREEN_FX_BTN => {
+                self.app.screen_fx = self.app.screen_fx.next();
+                self.app.last_pressed_button = Some(SCREEN_FX_BTN);
+                self.app.smoking_buttons.entry(SCREEN_FX_BTN).or_insert(0.0);
+                self.app.shader_btn_jello_spring.value = 1.0;
+                self.app.shader_btn_jello_spring.set_target(0.0);
+            }
             THEME_BTN => {
                 self.app.last_pressed_button = Some(THEME_BTN);
                 self.app.smoking_buttons.entry(THEME_BTN).or_insert(0.0);
@@ -5544,6 +5699,12 @@ impl IguanodonTestHarness {
                     shortcut: Some("Ctrl+M".into()),
                     enabled: true,
                 },
+                ContextMenuItem {
+                    id: "cycle_screen_fx".into(),
+                    label: "Cycle Screen FX (Rain / Monarchs)".into(),
+                    shortcut: Some("Ctrl+E".into()),
+                    enabled: true,
+                },
             ],
         );
     }
@@ -5555,6 +5716,7 @@ impl IguanodonTestHarness {
             "toggle_fire" => self.app.fire_shader_enabled = !self.app.fire_shader_enabled,
             "complete_progress" => self.app.progress_spring.set_target(1.0),
             "toggle_mode" => self.app.toggle_theme_mode(),
+            "cycle_screen_fx" => self.app.screen_fx = self.app.screen_fx.next(),
             _ => {}
         }
         Some(action)
@@ -5913,6 +6075,12 @@ impl IguanodonTestHarness {
                         id: "toggle_mode".into(),
                         label: "Toggle Light/Dark Mode".into(),
                         shortcut: Some("Ctrl+M".into()),
+                        enabled: true,
+                    },
+                    ContextMenuItem {
+                        id: "cycle_screen_fx".into(),
+                        label: "Cycle Screen FX (Rain / Monarchs)".into(),
+                        shortcut: Some("Ctrl+E".into()),
                         enabled: true,
                     },
                 ],
@@ -6366,6 +6534,43 @@ mod tests {
     }
 
     #[test]
+    fn test_screen_fx_button_and_context_menu_cycle_overlays() {
+        let mut harness = IguanodonTestHarness::new(412.0, 900.0);
+        harness.app.resize(412.0, 900.0);
+        assert!(harness.app.layout.bounds(SCREEN_FX_BTN).is_some(), "Screen FX button must be laid out");
+        assert_eq!(harness.app.screen_fx, ScreenFx::Off);
+        let (base, _) = harness.app.build_complete_gpu_instances();
+
+        harness.click_node(SCREEN_FX_BTN);
+        assert_eq!(harness.app.screen_fx, ScreenFx::RainDrops);
+        let (rain, _) = harness.app.build_complete_gpu_instances();
+        assert!(rain.len() > base.len());
+        let rain_id = iguanodon_shaders::unpack_material_and_border(rain.last().unwrap().params[3]).0;
+        assert_eq!(rain_id, ShaderMaterialId::GlobalRaindrops as u32);
+
+        harness.right_click_node(CONTEXT_MENU_REGION);
+        let idx = harness
+            .app
+            .context_menu
+            .items
+            .iter()
+            .position(|i| i.id == "cycle_screen_fx")
+            .expect("context menu must offer Cycle Screen FX");
+        harness.click_context_menu_item(idx);
+        assert_eq!(harness.app.screen_fx, ScreenFx::MonarchButterflies);
+        let (mon, _) = harness.app.build_complete_gpu_instances();
+        let last = mon.last().unwrap();
+        assert_eq!(
+            iguanodon_shaders::unpack_material_and_border(last.params[3]).0,
+            ShaderMaterialId::GlobalMonarchButterflies as u32
+        );
+        assert_eq!(last.shadow_color[1], iguanodon_shaders::monarch::POSE_MAGIC);
+
+        harness.click_node(SCREEN_FX_BTN);
+        assert_eq!(harness.app.screen_fx, ScreenFx::Off);
+    }
+
+    #[test]
     fn test_responsive_window_resize_reflows_layout_and_lazy_list() {
         let mut harness = IguanodonTestHarness::new(960.0, 600.0);
         let initial_vis = harness.app.lazy_layout.materialized_count();
@@ -6409,6 +6614,7 @@ mod tests {
                 MODE_BTN,
                 PRIMARY_BTN,
                 FIRE_SHADER_BTN,
+                SCREEN_FX_BTN,
                 EDIT_TEXT_FIELD,
                 DRAGGABLE_CARD_A,
                 DRAGGABLE_CARD_B,
