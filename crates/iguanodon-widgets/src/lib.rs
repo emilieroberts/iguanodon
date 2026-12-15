@@ -2548,7 +2548,7 @@ impl StandardBenchmarkApp {
                 let records = monarch::pose_instances(full, self.time_sec, params, &perches);
                 inst.fill_color_start[3] = params.intensity;
                 inst.fill_color_end = [params.density, params.variation, params.size_scale, 2.0];
-                inst.shadow_color = [records.len() as f32, monarch::POSE_MAGIC, 0.0, 0.0];
+                inst.shadow_color = [records.len() as f32, monarch::POSE_MAGIC, self.time_sec, 0.0];
                 inst.params[3] = ShaderMaterialId::GlobalMonarchButterflies as u32 as f32;
                 out.extend(records);
                 out.push(inst);
@@ -3915,6 +3915,33 @@ impl ApplierNode {
     }
 }
 
+/// Bitmask & magic tag packing per-screen monarch butterfly flock metadata into an overlay node's
+/// otherwise-unused `visual.border_rgba` (`u32`):
+/// - Bits `31,29..24` (`0xBF00_0000`) == `0xA200_0000`: per-screen flock metadata present (always non-zero).
+/// - Bit `30` (`0x4000_0000`): `paused` flag (`1` = freeze this screen's simulation clock while off-screen).
+/// - Bits `23..0` (`0x00FF_FFFF`): 24-bit `flock_seed` (e.g. `page_index + 1`).
+pub const MONARCH_FLOCK_META_MASK: u32 = 0xBF00_0000;
+pub const MONARCH_FLOCK_META_MAGIC: u32 = 0xA200_0000;
+pub const MONARCH_FLOCK_PAUSED_BIT: u32 = 0x4000_0000;
+
+#[inline]
+pub fn pack_monarch_flock_meta(flock_seed: u32, paused: bool) -> u32 {
+    MONARCH_FLOCK_META_MAGIC
+        | if paused { MONARCH_FLOCK_PAUSED_BIT } else { 0 }
+        | (flock_seed & 0x00FF_FFFF)
+}
+
+#[inline]
+pub fn unpack_monarch_flock_meta(border_rgba: u32) -> Option<(u32, bool)> {
+    if (border_rgba & MONARCH_FLOCK_META_MASK) == MONARCH_FLOCK_META_MAGIC {
+        let paused = (border_rgba & MONARCH_FLOCK_PAUSED_BIT) != 0;
+        let seed = border_rgba & 0x00FF_FFFF;
+        Some((seed, paused))
+    } else {
+        None
+    }
+}
+
 /// Retained scene graph managed by Kotlin's `IguanodonApplier` (`AbstractApplier<IguanodonNode>`).
 #[derive(Debug, Clone)]
 pub struct ApplierSceneGraph {
@@ -3929,6 +3956,10 @@ pub struct ApplierSceneGraph {
     pub scroll_overshoot_spring: SpringValue,
     /// Tracks clicked nodes that are continuously emitting rising smoke (`node_id -> elapsed_sec`).
     pub smoking_nodes: std::collections::HashMap<u64, f32>,
+    /// Per-screen monarch butterfly simulation clocks (`flock_seed -> local_time_sec`).
+    /// Advances only while a screen's monarch overlay is visible & unpaused, pauses while 1 screen
+    /// off-screen or covered by a modal, and evicts automatically when unmounted >= 2 screens away.
+    pub monarch_flock_clocks: std::collections::HashMap<u32, f32>,
     /// Shelf-packed multi-image RGBA8 icon/bitmap texture atlas bound to Vulkan `binding = 4`.
     pub image_atlas: DynamicImageAtlas,
     /// When `true`, omits the opaque theme background quad and clears to `Color::TRANSPARENT`
@@ -3960,6 +3991,7 @@ impl ApplierSceneGraph {
             press_smoke_spring: SpringValue::new(0.0, SpringSpec::new(0.85, 180.0)),
             scroll_overshoot_spring: SpringValue::new(0.0, SpringSpec::new(0.42, 420.0)),
             smoking_nodes: std::collections::HashMap::new(),
+            monarch_flock_clocks: std::collections::HashMap::new(),
             image_atlas: DynamicImageAtlas::default(),
             transparent_backdrop: false,
             shader_time_sec: 0.0,
@@ -3997,6 +4029,52 @@ impl ApplierSceneGraph {
             *smoke_age += dt;
             *smoke_age < 0.75
         });
+
+        let mut mounted_flocks: Vec<(u32, bool)> = Vec::new();
+        self.collect_mounted_monarch_flocks(self.root_id, 1.0, 0.0, &mut mounted_flocks);
+        if !mounted_flocks.is_empty() {
+            let step_dt = dt.max(0.0);
+            for &(seed, active) in &mounted_flocks {
+                let clock = self.monarch_flock_clocks.entry(seed).or_insert(0.0);
+                if active && step_dt > 0.0 {
+                    *clock += step_dt;
+                }
+            }
+            // Evict any home-screen flock that has been lazy-unmounted (>= 2 screens away).
+            // Note: when `mounted_flocks` is temporarily empty (e.g. App Drawer / Settings modal open),
+            // resident clocks stay paused rather than evicted so returning to Home resumes in place.
+            self.monarch_flock_clocks
+                .retain(|k, _| mounted_flocks.iter().any(|(s, _)| s == k));
+        }
+    }
+
+    fn collect_mounted_monarch_flocks(
+        &self,
+        node_id: u64,
+        inherited_alpha: f32,
+        inherited_rot_y: f32,
+        out: &mut Vec<(u32, bool)>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
+        let front_facing =
+            eff_rot_y.abs() < 0.0005 || iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y);
+        if node.shader.shader_id == ShaderMaterialId::GlobalMonarchButterflies as u8 {
+            if let Some((seed, paused)) = unpack_monarch_flock_meta(node.visual.border_rgba) {
+                let active = !paused && eff_alpha > 0.004 && front_facing;
+                if let Some(existing) = out.iter_mut().find(|(s, _)| *s == seed) {
+                    existing.1 |= active;
+                } else {
+                    out.push((seed, active));
+                }
+            }
+        }
+        for &cid in &node.children {
+            self.collect_mounted_monarch_flocks(cid, eff_alpha, eff_rot_y, out);
+        }
     }
 
     pub fn ensure_node(&mut self, node_id: u64, kind: u8) -> &mut ApplierNode {
@@ -4064,6 +4142,7 @@ impl ApplierSceneGraph {
         self.hovered_node_id = None;
         self.focused_node_id = None;
         self.active_drag_node_id = None;
+        self.monarch_flock_clocks.clear();
     }
 
     /// Recomputes layout bounds (`Rect`) across the retained `ApplierSceneGraph` for hit-testing.
@@ -4760,6 +4839,82 @@ impl ApplierSceneGraph {
         (out, widget_nodes)
     }
 
+    /// Collects unrotated `IconAtlas` perch candidates from earlier sibling subtrees inside the
+    /// same parent container (e.g. a single Home Screen page), without clipping against the root
+    /// viewport edges so butterflies stay locked onto their page's icons even while the page
+    /// slides, scales, or rotates in 3D Cube / 2D Wheel transitions.
+    fn collect_sibling_perch_icons(&self, overlay_node_id: u64) -> Vec<SdfPrimitiveInstance> {
+        let Some(overlay_node) = self.nodes.get(&overlay_node_id) else {
+            return Vec::new();
+        };
+        let Some(parent_id) = overlay_node.parent_id else {
+            return Vec::new();
+        };
+        let Some(parent) = self.nodes.get(&parent_id) else {
+            return Vec::new();
+        };
+        let unbounded_clip = Rect::new(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+        let mut icons = Vec::new();
+        for &sib_id in &parent.children {
+            if sib_id == overlay_node_id {
+                break;
+            }
+            self.collect_perch_icons_in_subtree(sib_id, unbounded_clip, 1.0, &mut icons);
+        }
+        icons
+    }
+
+    fn collect_perch_icons_in_subtree(
+        &self,
+        node_id: u64,
+        internal_clip: Rect,
+        inherited_alpha: f32,
+        out_icons: &mut Vec<SdfPrimitiveInstance>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        if eff_alpha <= 0.004 {
+            return;
+        }
+        let b = node.bounds;
+        if b.width <= 0.5 || b.height <= 0.5 {
+            return;
+        }
+        let next_clip = if node.visual.clip != 0 || node.scroll_axis != 0 {
+            let vis = internal_clip.intersect(&b);
+            if vis.width <= 0.5 || vis.height <= 0.5 {
+                return;
+            }
+            vis
+        } else {
+            internal_clip
+        };
+
+        if b.width >= 20.0 && b.height >= 20.0 && eff_alpha >= 0.5 {
+            if let Some(uv_rect) = node
+                .image_hash
+                .and_then(|h| self.image_atlas.entries.get(&h).copied())
+            {
+                out_icons.push(SdfPrimitiveInstance {
+                    rect: b.to_array(),
+                    corner_radii: uv_rect,
+                    clip_rect: next_clip.to_array(),
+                    fill_color_start: [1.0, 1.0, 1.0, eff_alpha],
+                    fill_color_end: [0.0; 4],
+                    border_color: [0.0; 4],
+                    shadow_color: [0.0; 4],
+                    params: [0.0, 0.0, 4.0, ShaderMaterialId::IconAtlas as u32 as f32],
+                });
+            }
+        }
+
+        for &cid in &node.children {
+            self.collect_perch_icons_in_subtree(cid, next_clip, eff_alpha, out_icons);
+        }
+    }
+
     fn emit_node_gpu_instances(
         &self,
         node_id: u64,
@@ -4931,9 +5086,27 @@ impl ApplierSceneGraph {
                 } else {
                     0.75
                 };
+                let dist_int = if node.visual.bg_rgba == 0
+                    && border_fx != BorderShaderEffect::None
+                    && node.visual.border_rgba != 0
+                {
+                    let raw_a = ((node.visual.border_rgba as u32 >> 24) & 0xFF) as f32 / 255.0;
+                    if raw_a > 0.01 {
+                        raw_a.clamp(0.08, 1.15)
+                    } else {
+                        0.50
+                    }
+                } else {
+                    0.50
+                };
+                let bw_gain = if border_fx == BorderShaderEffect::FrostCrystalBorder {
+                    (glow_int * 1.65).clamp(0.16, 1.65)
+                } else {
+                    glow_int
+                };
                 let icon_bw = if node.visual.bg_rgba == 0 {
                     if border_fx != BorderShaderEffect::None {
-                        (if bw > 0.0 { bw } else { 1.15 }) * (0.48 + 0.56 * glow_int)
+                        (if bw > 0.0 { bw } else { 1.15 }) * (0.48 + 0.56 * bw_gain)
                     } else if bw > 0.0 {
                         bw
                     } else {
@@ -4947,7 +5120,7 @@ impl ApplierSceneGraph {
                     corner_radii: uv_rect,
                     clip_rect: node_clip.to_array(),
                     fill_color_start: [1.0, 1.0, 1.0, eff_alpha],
-                    fill_color_end: [radius, sheen, glow_int, 0.0],
+                    fill_color_end: [radius, sheen, glow_int, dist_int],
                     border_color: if node.visual.bg_rgba == 0 {
                         border_c.to_array()
                     } else {
@@ -5032,22 +5205,55 @@ impl ApplierSceneGraph {
                         variation: inst_end_c[1],
                         size_scale: inst_end_c[2],
                     };
-                    let perches = iguanodon_shaders::monarch::select_perches(
-                        out,
+                    let (flock_seed, sim_time) =
+                        if let Some((seed, _)) = unpack_monarch_flock_meta(node.visual.border_rgba) {
+                            (
+                                seed,
+                                self.monarch_flock_clocks.get(&seed).copied().unwrap_or(0.0),
+                            )
+                        } else {
+                            (0, self.shader_time_sec)
+                        };
+                    let sibling_icons = self.collect_sibling_perch_icons(node_id);
+                    let perches = if node.parent_id.is_some() && !sibling_icons.is_empty() {
+                        iguanodon_shaders::monarch::select_perches_seeded(
+                            &sibling_icons,
+                            box_rect,
+                            mon_params.density,
+                            sim_time,
+                            flock_seed,
+                        )
+                    } else if unpack_monarch_flock_meta(node.visual.border_rgba).is_some() {
+                        // Scoped per-screen flock on a page with no app icons: bask on glass only
+                        // (never borrow icons from another home screen!).
+                        [None; iguanodon_shaders::monarch::MAX_SLOTS]
+                    } else {
+                        iguanodon_shaders::monarch::select_perches_seeded(
+                            out,
+                            box_rect,
+                            mon_params.density,
+                            sim_time,
+                            flock_seed,
+                        )
+                    };
+                    let records = iguanodon_shaders::monarch::pose_instances_seeded(
                         box_rect,
-                        mon_params.density,
-                        self.shader_time_sec,
-                    );
-                    let records = iguanodon_shaders::monarch::pose_instances(
-                        box_rect,
-                        self.shader_time_sec,
+                        sim_time,
                         mon_params,
                         &perches,
+                        flock_seed,
                     );
-                    atmo_shadow_c = [records.len() as f32, iguanodon_shaders::monarch::POSE_MAGIC, 0.0, 0.0];
+                    atmo_shadow_c = [
+                        records.len() as f32,
+                        iguanodon_shaders::monarch::POSE_MAGIC,
+                        sim_time,
+                        flock_seed as f32,
+                    ];
                     out.extend(records);
                 }
-                let inst_border_c = if mat == ShaderMaterialId::ElectricJellyfish && node.shader.p2 > 0.25 {
+                let inst_border_c = if is_global_atmo_shader {
+                    [0.0; 4]
+                } else if mat == ShaderMaterialId::ElectricJellyfish && node.shader.p2 > 0.25 {
                     [
                         border_c.r,
                         border_c.g,
@@ -5057,9 +5263,37 @@ impl ApplierSceneGraph {
                 } else {
                     border_c.to_array()
                 };
+                let unpack_dist_bright = |val: f32| -> Option<(f32, Option<f32>)> {
+                    if val <= -10.0 {
+                        let raw = (-val - 10.0).round() as i32;
+                        let d = ((raw / 2000) as f32 * 0.001).clamp(0.05, 1.15);
+                        let b = ((raw % 2000) as f32 * 0.001).clamp(0.05, 1.05);
+                        Some((d, Some(b)))
+                    } else if val <= -1.0 {
+                        Some(((-val - 1.0).clamp(0.08, 1.15), None))
+                    } else {
+                        None
+                    }
+                };
+                let raw_dist_bright = if !is_global_atmo_shader {
+                    if node.shader.p1 <= -1.0 {
+                        unpack_dist_bright(node.shader.p1)
+                    } else if border_fx != BorderShaderEffect::None && node.shader.p0 <= -1.0 {
+                        unpack_dist_bright(node.shader.p0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let non_atlas_radii = match raw_dist_bright {
+                    Some((d, Some(b))) => [radius, radius, -b, -d],
+                    Some((d, None)) => [radius, radius, radius, -d],
+                    None => [radius; 4],
+                };
                 out.push(SdfPrimitiveInstance {
                     rect: box_rect,
-                    corner_radii: [radius; 4],
+                    corner_radii: non_atlas_radii,
                     clip_rect: node_clip.to_array(),
                     fill_color_start: fill_c.to_array(),
                     fill_color_end: inst_end_c,
@@ -6531,6 +6765,101 @@ mod tests {
             total_records += n;
         }
         assert!(total_records > 40, "butterflies must be simulated ({total_records})");
+    }
+
+    #[test]
+    fn test_per_screen_monarch_flocks_pause_offscreen_and_evict_two_screens_away() {
+        use iguanodon_shaders::monarch::POSE_MAGIC;
+        let mut scene = ApplierSceneGraph::new();
+        let theme = ThemeDescriptor::iguanodon_default();
+        let vp = Rect::new(0.0, 0.0, 400.0, 860.0);
+
+        let mount_page = |scene: &mut ApplierSceneGraph,
+                          idx: usize,
+                          page_box_id: u64,
+                          monarch_id: u64,
+                          seed: u32,
+                          offset_x: f32,
+                          alpha: f32,
+                          paused: bool| {
+            scene.insert_child(1, idx, page_box_id, 2);
+            {
+                let pb = scene.ensure_node(page_box_id, 2);
+                pb.layout.width = 400.0;
+                pb.layout.height = 860.0;
+                pb.transform.offset_x = offset_x;
+                pb.transform.opacity = alpha;
+            }
+            scene.insert_child(page_box_id, 0, monarch_id, 2);
+            {
+                let mn = scene.ensure_node(monarch_id, 2);
+                mn.layout.width = 400.0;
+                mn.layout.height = 860.0;
+                mn.visual.border_rgba = pack_monarch_flock_meta(seed, paused);
+                mn.shader = ApplierShaderEffect {
+                    shader_id: ShaderMaterialId::GlobalMonarchButterflies as u8,
+                    p0: 0.9,
+                    p1: 1.0,
+                    p2: 0.5,
+                    p3: 1.0,
+                };
+            }
+        };
+
+        // 1. Start on Screen 0 (seed 1 active) with Screen 1 (seed 2 paused 1 screen away);
+        //    Screen 2 (seed 3) is >= 2 screens away (lazy-unmounted).
+        mount_page(&mut scene, 0, 10, 11, 1, 0.0, 1.0, false);
+        mount_page(&mut scene, 1, 20, 21, 2, 400.0, 0.0, true);
+        scene.step_animations(1.5);
+        scene.recompute_layout(400.0, 860.0);
+        assert_eq!(scene.monarch_flock_clocks.get(&1).copied(), Some(1.5));
+        assert_eq!(scene.monarch_flock_clocks.get(&2).copied(), Some(0.0));
+        assert!(!scene.monarch_flock_clocks.contains_key(&3));
+
+        // Only Screen 0 emits GPU monarch overlay + pose records (Screen 1 has 0 GPU cost while off-screen)
+        let (inst_s0, _) = scene.build_gpu_instances(vp, &theme);
+        let overlays_s0: Vec<_> = inst_s0
+            .iter()
+            .filter(|i| i.shadow_color[1] == POSE_MAGIC && i.rect[2] > 100.0)
+            .collect();
+        assert_eq!(overlays_s0.len(), 1);
+        assert_eq!(overlays_s0[0].shadow_color[2], 1.5);
+        assert_eq!(overlays_s0[0].shadow_color[3], 1.0);
+
+        // 2. Switch to Screen 1: Screen 0 pauses at 1.5s, Screen 1 ticks +2.0s, Screen 2 lazy-loads paused at 0.0s!
+        {
+            scene.ensure_node(10, 2).transform.opacity = 0.0;
+            scene.ensure_node(11, 2).visual.border_rgba = pack_monarch_flock_meta(1, true);
+            scene.ensure_node(20, 2).transform.offset_x = 0.0;
+            scene.ensure_node(20, 2).transform.opacity = 1.0;
+            scene.ensure_node(21, 2).visual.border_rgba = pack_monarch_flock_meta(2, false);
+        }
+        mount_page(&mut scene, 2, 30, 31, 3, 400.0, 0.0, true);
+        scene.step_animations(2.0);
+        assert_eq!(
+            scene.monarch_flock_clocks.get(&1).copied(),
+            Some(1.5),
+            "Screen 0 must stay paused at 1.5s while 1 screen away"
+        );
+        assert_eq!(scene.monarch_flock_clocks.get(&2).copied(), Some(2.0));
+        assert_eq!(scene.monarch_flock_clocks.get(&3).copied(), Some(0.0));
+
+        // 3. Switch to Screen 2: Screen 0 is now 2 screens away (unmounted -> evicted!), Screen 1 pauses at 2.0s.
+        scene.remove_children(1, 0, 1); // unmount page_box_id 10 (seed 1)
+        {
+            scene.ensure_node(20, 2).transform.opacity = 0.0;
+            scene.ensure_node(21, 2).visual.border_rgba = pack_monarch_flock_meta(2, true);
+            scene.ensure_node(30, 2).transform.offset_x = 0.0;
+            scene.ensure_node(30, 2).transform.opacity = 1.0;
+            scene.ensure_node(31, 2).visual.border_rgba = pack_monarch_flock_meta(3, false);
+        }
+        scene.step_animations(0.75);
+        assert!(
+            !scene.monarch_flock_clocks.contains_key(&1),
+            "Screen 0 clock must be evicted once >= 2 screens away"
+        );
+        assert_eq!(scene.monarch_flock_clocks.get(&2).copied(), Some(2.0));
+        assert_eq!(scene.monarch_flock_clocks.get(&3).copied(), Some(0.75));
     }
 
     #[test]

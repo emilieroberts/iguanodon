@@ -45,6 +45,9 @@ const BLACK: V3 = V3(0.045, 0.034, 0.032);
 const FW_ROOT: V2 = V2(0.05, 0.10);
 const HW_ROOT: V2 = V2(0.04, -0.02);
 const PIVOT: V2 = V2(0.05, 0.06);
+const MON_X_HINGE: f32 = 0.038;
+const MON_FLEX: f32 = 1.35;
+const MON_ANAT: f32 = 1.20;
 const TAU: f32 = std::f32::consts::TAU;
 const PI: f32 = std::f32::consts::PI;
 
@@ -119,11 +122,40 @@ impl V3 {
     fn add(self, o: V3) -> V3 {
         V3(self.0 + o.0, self.1 + o.1, self.2 + o.2)
     }
+    #[inline]
+    fn neg(self) -> V3 {
+        V3(-self.0, -self.1, -self.2)
+    }
+    #[inline]
+    fn dot(self, o: V3) -> f32 {
+        self.0 * o.0 + self.1 * o.1 + self.2 * o.2
+    }
+    #[inline]
+    fn norm(self) -> V3 {
+        let l = self.dot(self).sqrt();
+        if l > 0.0 {
+            self.mul(1.0 / l)
+        } else {
+            self
+        }
+    }
 }
 
 /// Premultiplied RGBA accumulator.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct V4(f32, f32, f32, f32);
+
+impl V4 {
+    #[inline]
+    fn mix(self, o: V4, t: f32) -> V4 {
+        V4(
+            mix(self.0, o.0, t),
+            mix(self.1, o.1, t),
+            mix(self.2, o.2, t),
+            mix(self.3, o.3, t),
+        )
+    }
+}
 
 #[inline]
 fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -168,6 +200,17 @@ fn over(dst: V4, rgb: V3, a: f32) -> V4 {
     )
 }
 
+#[inline]
+fn premul_over(fg: V4, bg: V4) -> V4 {
+    let k = 1.0 - fg.3;
+    V4(
+        fg.0 + bg.0 * k,
+        fg.1 + bg.1 * k,
+        fg.2 + bg.2 * k,
+        fg.3 + bg.3 * k,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Hashes (bit-identical with `mon_hash_u` / `mon_h` in the GLSL) & life cycle
 // ---------------------------------------------------------------------------
@@ -199,15 +242,31 @@ pub fn active_slots(dens: f32) -> usize {
 }
 
 #[inline]
+fn slot_id(slot: u32, flock_seed: u32) -> u32 {
+    if flock_seed == 0 {
+        slot
+    } else {
+        slot.wrapping_add(hash_u(flock_seed ^ 0x4d4f_4e32) & 0x00ff_ffff)
+    }
+}
+
+#[inline]
 fn period(slot: u32) -> f32 {
     mix(19.0, 31.0, hash01(slot, 7))
+}
+
+/// Returns `(cycle_index, phase_in_cycle)` for a butterfly slot at time `t` within `flock_seed`.
+#[inline]
+pub fn cycle_seeded(slot: u32, flock_seed: u32, t: f32) -> (u32, f32) {
+    let sid = slot_id(slot, flock_seed);
+    let x = t.max(0.0) / period(sid) + hash01(sid, 11) + slot as f32 * 0.37;
+    (x.floor() as u32, fract(x))
 }
 
 /// Returns `(cycle_index, phase_in_cycle)` for a butterfly slot at time `t`.
 #[inline]
 pub fn cycle(slot: u32, t: f32) -> (u32, f32) {
-    let x = t.max(0.0) / period(slot) + hash01(slot, 11) + slot as f32 * 0.37;
-    (x.floor() as u32, fract(x))
+    cycle_seeded(slot, 0, t)
 }
 
 #[inline]
@@ -245,14 +304,28 @@ pub fn select_perches(
     density_in: f32,
     t: f32,
 ) -> [Option<[f32; 4]>; MAX_SLOTS] {
+    select_perches_seeded(instances_below, overlay_rect, density_in, t, 0)
+}
+
+/// Per-flock seeded variant of [`select_perches`]; `flock_seed == 0` matches [`select_perches`]
+/// identically, while non-zero seeds (e.g. `page_index + 1`) give each home screen its own
+/// independent butterfly population and icon perch preferences.
+pub fn select_perches_seeded(
+    instances_below: &[SdfPrimitiveInstance],
+    overlay_rect: [f32; 4],
+    density_in: f32,
+    t: f32,
+    flock_seed: u32,
+) -> [Option<[f32; 4]>; MAX_SLOTS] {
     let mut out = [None; MAX_SLOTS];
     let n = active_slots(normalized_density(density_in));
     let mut target = [-1.0_f32; MAX_SLOTS];
     let mut best = [2.0_f32; MAX_SLOTS];
     let mut any = false;
     for (i, tg) in target.iter_mut().enumerate().take(n) {
-        let (cyc, _) = cycle(i as u32, t);
-        let key = cycle_key(i as u32, cyc);
+        let sid = slot_id(i as u32, flock_seed);
+        let (cyc, _) = cycle_seeded(i as u32, flock_seed, t);
+        let key = cycle_key(sid, cyc);
         if cycle_wants_icon(key) {
             *tg = hash01(key, 3);
             any = true;
@@ -388,7 +461,12 @@ fn variation(seed: u32, irreg: f32) -> Var {
 }
 
 fn fore_sd(q: V2, v: &Var) -> f32 {
-    sd_tri(q, FW_ROOT, v.apex, v.tornus) - 0.035
+    let mut d = sd_tri(q, FW_ROOT, v.apex, v.tornus) - 0.035;
+    if d < 0.08 && q.0 > 0.28 && q.1 < 0.04 {
+        let rq = q.sub(FW_ROOT);
+        d -= 0.0042 * (rq.1.atan2(rq.0) * 34.0).cos() * smoothstep(0.28, 0.55, q.0);
+    }
+    d
 }
 
 fn hind_sd(q: V2, v: &Var) -> f32 {
@@ -400,7 +478,12 @@ fn hind_sd(q: V2, v: &Var) -> f32 {
         V2(0.50, -0.10).mul(v.hw),
         V2(0.07, -0.62).mul(v.hw),
     );
-    smin(de, dt, 0.07)
+    let mut d = smin(de, dt, 0.07);
+    let rq = q.sub(HW_ROOT);
+    if d < 0.08 && rq.dot(rq) > 0.28 * 0.28 {
+        d -= 0.0048 * (rq.1.atan2(rq.0) * 28.0).cos();
+    }
+    d
 }
 
 fn orange(rn: f32, hue: f32, under: bool, fore: bool) -> V3 {
@@ -588,7 +671,12 @@ struct Pose {
     head: V2,
     dorsal: V2,
     scale: f32,
-    span: f32,
+    fore_elev: f32,
+    hind_elev: f32,
+    fore_omega: f32,
+    fore_alpha: f32,
+    roll: f32,
+    pitch: f32,
     side: bool,
     sweep: f32,
     z: f32,
@@ -609,7 +697,12 @@ impl Pose {
             head: V2(0.0, -1.0),
             dorsal: V2(1.0, 0.0),
             scale: 1.0,
-            span: 1.0,
+            fore_elev: 0.20,
+            hind_elev: 0.16,
+            fore_omega: 0.0,
+            fore_alpha: 0.0,
+            roll: 0.0,
+            pitch: 0.22,
             side: false,
             sweep: 0.0,
             z: 0.5,
@@ -637,19 +730,370 @@ impl Pose {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct WingProj25D {
+    hit: bool,
+    w: V2,
+    under: bool,
+    sp_mag: f32,
+    u0: f32,
+    chord_lag: f32,
+    phi_root: f32,
+    z_total: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_wing_25d(
+    q: V2,
+    s: f32,
+    elev: f32,
+    omega: f32,
+    alpha: f32,
+    roll: f32,
+    pitch: f32,
+    sweep_extra: f32,
+    is_fore: bool,
+) -> WingProj25D {
+    let phi_root = elev - s * roll;
+    let (s_r, c_r) = phi_root.sin_cos();
+    let sp_mag = (c_r * c_r + 0.085 * 0.085).sqrt();
+    let under = c_r < 0.0;
+    let dir_x = if under { -s } else { s };
+    let dir_sign = if under { -1.0 } else { 1.0 };
+    let dx = (q.0 - s * MON_X_HINGE * roll.cos()) * dir_x;
+    if dx < -0.24 {
+        return WingProj25D::default();
+    }
+
+    // Surface-normal 3D span arch (exact quadratic inverse)
+    let bend_tip = MON_FLEX * (-0.30 * omega + 0.22 * alpha + 0.05);
+    let kappa = (-dir_sign * bend_tip * s_r).max(-0.37 * sp_mag);
+    let dx_pos = dx.max(0.0);
+    let disc = (sp_mag * sp_mag + 4.0 * kappa * dx_pos).max(1e-6);
+    let u0 = (2.0 * dx_pos) / (sp_mag + disc.sqrt());
+    if u0 > 1.52 {
+        return WingProj25D::default();
+    }
+
+    // Quadrature drag + turnaround whip, chordwise sail billow & travelling ripple
+    let (sp_p, cp) = pitch.sin_cos();
+    let cp_safe = cp.max(0.25);
+    let wy_lin = (q.1 - u0 * s_r * sp_p) / cp_safe;
+    let y_spar = 0.09 - 0.07 * u0.min(1.1);
+    let chord_lag = (y_spar - wy_lin).clamp(0.0, 0.88);
+    let c_norm = (chord_lag / 0.62).min(1.0);
+    let u_el = u0.min(1.28);
+    let u_el_15 = u_el * u_el.sqrt();
+    let u_el_25 = u_el * u_el_15;
+    let sail = 4.0 * c_norm * (1.0 - c_norm) * u_el_15;
+
+    let w_perp = MON_FLEX
+        * (-0.34 * omega * u_el * u_el
+            + 0.24 * alpha * u_el_25
+            + 0.065 * u_el * (1.0 - 0.58 * u_el)
+            - 0.27 * (omega - 0.45 * alpha) * u_el * chord_lag
+            - 0.16 * omega * sail);
+    let z_total = -s * MON_X_HINGE * roll.sin() + u0 * s_r + w_perp * c_r;
+    let persp = 1.0 / (1.0 + 0.135 * z_total.clamp(-0.65, 0.95));
+    let slope = MON_FLEX * (-0.68 * omega * u_el + 0.60 * alpha * u_el_15 - 0.27 * omega * chord_lag);
+
+    let rip_arg = 3.5 * u_el + 4.4 * chord_lag;
+    let (rip_sin, rip_cos) = rip_arg.sin_cos();
+    let ripple = 0.028 * u_el_15 * chord_lag * (-alpha * rip_cos - omega * rip_sin);
+    let u_arc = u0 * persp * (1.0 + 0.11 * (slope * slope).min(1.8))
+        + MON_FLEX * (-0.092 * omega + 0.060 * alpha) * sail
+        + ripple;
+
+    let u_cl = u0.min(1.0);
+    let dy_cant = MON_FLEX
+        * ((0.135 * omega - 0.095 * alpha) * (0.40 * u_el * u_el + 0.85 * u_el_25)
+            - 0.052 * (omega + 0.45 * alpha) * 4.0 * u_cl * (1.0 - u_cl)
+            + 0.056 * (omega - 0.45 * alpha) * u_el * chord_lag);
+
+    let wx = MON_X_HINGE + u_arc.max(0.0) + dx.min(0.0) * persp / sp_mag;
+    let wy = ((q.1 - z_total * sp_p) / cp_safe) * persp - dy_cant;
+    let mut w = V2(wx, wy);
+
+    if !is_fore {
+        w = PIVOT.add(rot(w.sub(PIVOT), sweep_extra));
+    }
+
+    // Anatomical monarch silhouette curve (forewing arched costa + S-curved termen, hindwing arch)
+    if is_fore {
+        let un = ((w.0 - 0.05) / 0.96).clamp(0.0, 1.0);
+        w.1 -= 0.070 * MON_ANAT * 4.0 * un * (1.0 - un) * (1.16 - 0.32 * un);
+        let tm = ((0.05 - w.1) / 0.48).clamp(0.0, 1.0);
+        let bell = 4.0 * tm * (1.0 - tm);
+        let s_curve = bell * (0.5 - tm) * 4.0;
+        w.0 -= MON_ANAT * (0.045 * bell + 0.026 * s_curve) * smoothstep(0.26, 0.68, un);
+    } else {
+        let hun = ((w.0 - 0.04) / 0.66).clamp(0.0, 1.0);
+        w.1 -= 0.038 * MON_ANAT * 4.0 * hun * (1.0 - hun);
+    }
+
+    WingProj25D {
+        hit: true,
+        w,
+        under,
+        sp_mag,
+        u0,
+        chord_lag,
+        phi_root,
+        z_total,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shade_wing_3d(
+    base_c: V3,
+    proj: &WingProj25D,
+    s: f32,
+    elev: f32,
+    omega: f32,
+    alpha: f32,
+    pitch: f32,
+    ao_ov: f32,
+    key_l: V3,
+) -> V3 {
+    let u_el = proj.u0.min(1.28);
+    let u_el_15 = u_el * u_el.sqrt();
+    let d_phi =
+        (-(0.52 * omega * u_el - 0.36 * alpha * u_el_15) + 0.34 * omega * proj.chord_lag) * MON_FLEX;
+    let (sp_p, cp) = pitch.sin_cos();
+    let (s_phi, c_phi) = (proj.phi_root + d_phi).sin_cos();
+    let n_dorsal = V3(
+        -s * s_phi,
+        ((-0.26 * omega + 0.18 * alpha) * u_el - 0.22 * omega * proj.chord_lag) * MON_FLEX * cp
+            + c_phi * sp_p,
+        c_phi * cp,
+    )
+    .norm();
+    let n = if proj.under { n_dorsal.neg() } else { n_dorsal };
+
+    let ao_root = 1.0
+        - 0.20
+            * elev.clamp(0.0, 1.35)
+            * (1.0 - smoothstep(0.02, 0.22, proj.w.0 - MON_X_HINGE));
+    let ao = ao_root * ao_ov;
+
+    let ndl = n.dot(key_l);
+    let diff = 0.62 + 0.34 * ndl.max(0.0) + 0.08 * (-ndl).max(0.0);
+    let h = key_l.add(V3(0.0, 0.0, 1.0)).norm();
+    let ndh = n.dot(h).max(0.0);
+    let ndh2 = ndh * ndh;
+    let ndh4 = ndh2 * ndh2;
+    let sheen = (ndh4 * ndh2 * ndh) * 0.27;
+    let graz = (1.0 - n.2.abs()).max(0.0);
+    let trans = V3(1.05, 0.68, 0.22).mul(
+        (graz * graz.sqrt()) * (0.24 + 0.36 * (-ndl).max(0.0)) * 0.27,
+    );
+
+    base_c
+        .mul(diff * ao)
+        .add(base_c.mix(V3(1.0, 1.0, 1.0), 0.18).mul(sheen * ao))
+        .add(trans.mul(0.22 + 0.78 * base_c.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_wing_side_25d(
+    q: V2,
+    s: f32,
+    p: &Pose,
+    v: &Var,
+    aa: f32,
+    hind_omega: f32,
+    hind_alpha: f32,
+    sweep_extra: f32,
+    key_l: V3,
+) -> (V4, f32, f32) {
+    let pf = project_wing_25d(
+        q,
+        s,
+        p.fore_elev,
+        p.fore_omega,
+        p.fore_alpha,
+        p.roll,
+        p.pitch,
+        0.0,
+        true,
+    );
+    let ph = project_wing_25d(
+        q,
+        s,
+        p.hind_elev,
+        hind_omega,
+        hind_alpha,
+        p.roll,
+        p.pitch,
+        sweep_extra,
+        false,
+    );
+
+    let mut df = 1.0_f32;
+    let mut aw_f = aa;
+    if pf.hit && pf.u0 <= 1.28 && (q.0 - s * MON_X_HINGE * p.roll.cos()) * (if pf.under { -s } else { s }) >= -0.05 {
+        aw_f = aa * V2(0.72 / pf.sp_mag, 0.70).len();
+        df = fore_sd(pf.w, v);
+    }
+
+    let mut c_side = V4::default();
+    let mut z_out = 0.0_f32;
+    let mut wx_out = MON_X_HINGE;
+    let mut ah = 0.0_f32;
+
+    if ph.hit && ph.u0 <= 1.28 && (q.0 - s * MON_X_HINGE * p.roll.cos()) * (if ph.under { -s } else { s }) >= -0.05 {
+        let aw_h = aa * V2(0.72 / ph.sp_mag, 0.70).len();
+        let dh = hind_sd(ph.w, v);
+        if dh < aw_h {
+            ah = 1.0 - smoothstep(-aw_h, aw_h, dh);
+            let base_c = hind_color(ph.w, v, ph.under, dh, aw_h, p.seed);
+            let ao_ov = mix(0.82, 1.0, smoothstep(-0.02, 0.08, df));
+            let lit = shade_wing_3d(
+                base_c,
+                &ph,
+                s,
+                p.hind_elev,
+                hind_omega,
+                hind_alpha,
+                p.pitch,
+                ao_ov,
+                key_l,
+            );
+            c_side = over(c_side, lit, ah);
+            z_out = ph.z_total;
+            wx_out = ph.w.0;
+        }
+    }
+
+    if df < aw_f {
+        let af = 1.0 - smoothstep(-aw_f, aw_f, df);
+        let base_c = fore_color(pf.w, v, pf.under, df, aw_f, p.seed);
+        let lit = shade_wing_3d(
+            base_c,
+            &pf,
+            s,
+            p.fore_elev,
+            p.fore_omega,
+            p.fore_alpha,
+            p.pitch,
+            1.0,
+            key_l,
+        );
+        c_side = over(c_side, lit, af);
+        if ah > 0.0 {
+            z_out = mix(z_out, pf.z_total, af);
+            wx_out = mix(wx_out, pf.w.0, af);
+        } else {
+            z_out = pf.z_total;
+            wx_out = pf.w.0;
+        }
+    }
+
+    (c_side, z_out, wx_out)
+}
+
 fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32) -> f32 {
-    let mut d = if p.side {
+    let (mut d, qb) = if p.side {
         let qf = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.06));
         let qh = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.30));
-        fore_sd(qf, v).min(hind_sd(qh, v))
+        (fore_sd(qf, v).min(hind_sd(qh, v)), q)
     } else {
-        let sp = p.span.max(0.07);
-        let qw = V2(q.0.abs() / sp, q.1);
-        fore_sd(qw, v).min(hind_sd(qw, v)) * sp.max(0.25)
+        let hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
+        let hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
+        let sweep_extra = MON_FLEX * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+        let mut dw = 1e3_f32;
+        for s in [-1.0_f32, 1.0] {
+            let pf = project_wing_25d(
+                q,
+                s,
+                p.fore_elev,
+                p.fore_omega,
+                p.fore_alpha,
+                p.roll,
+                p.pitch,
+                0.0,
+                true,
+            );
+            if pf.hit {
+                dw = dw.min(fore_sd(pf.w, v) * pf.sp_mag.max(0.25));
+            }
+            let ph = project_wing_25d(
+                q,
+                s,
+                p.hind_elev,
+                hind_omega,
+                hind_alpha,
+                p.roll,
+                p.pitch,
+                sweep_extra,
+                false,
+            );
+            if ph.hit {
+                dw = dw.min(hind_sd(ph.w, v) * ph.sp_mag.max(0.25));
+            }
+        }
+        let qb = V2(
+            q.0 + 0.012 * p.roll.sin(),
+            q.1 / (p.pitch * 0.65).cos().max(0.5),
+        );
+        (dw, qb)
     };
-    let db = sd_ellipse(q.sub(V2(0.0, -0.20 * v.body)), V2(0.07, 0.48).mul(v.body));
+    let db = sd_ellipse(qb.sub(V2(0.0, -0.20 * v.body)), V2(0.07, 0.48).mul(v.body));
     d = d.min(db);
     1.0 - smoothstep(-blur, blur, d)
+}
+
+fn shade_body_and_antennae(qb: V2, p: &Pose, b: f32, aa: f32) -> V4 {
+    let mut c_body = V4::default();
+    let d_head = qb.sub(V2(0.0, 0.17 * b)).len() - 0.056 * b;
+    let d_thx = sd_ellipse(qb.sub(V2(0.0, 0.04 * b)), V2(0.078, 0.13).mul(b));
+    let d_abd = sd_ellipse(qb.sub(V2(0.0, -0.37 * b)), V2(0.054, 0.30).mul(b));
+    let d_body = d_head.min(d_thx).min(d_abd);
+    if d_body < aa {
+        let cyl = (1.0 - qb.0.abs() / (0.08 * b)).clamp(0.0, 1.0);
+        let mut bc = BLACK.add(V3(0.10, 0.09, 0.09).mul(cyl * cyl));
+        if d_head.min(d_thx) < 0.0 {
+            let cell_sz = 0.040 * b;
+            let g = qb.mul(1.0 / cell_sz);
+            let gi = V2(g.0.floor(), g.1.floor());
+            let gf = V2(fract(g.0) - 0.5, fract(g.1) - 0.5);
+            let hh = hash01(
+                p.seed ^ 0x51,
+                ((gi.0 as i32 + 64) as u32)
+                    .wrapping_mul(131)
+                    .wrapping_add((gi.1 as i32 + 64) as u32),
+            );
+            if hh < 0.50 {
+                let dd = (gf.len() - 0.22) * cell_sz;
+                bc = bc.mix(V3(0.96, 0.96, 0.96), 1.0 - smoothstep(-aa, aa, dd));
+            }
+        } else if d_abd < 0.0 {
+            let fy = (qb.1 + 0.14 * b) / (0.065 * b);
+            let ring = (fract(fy) - 0.5).abs() * 0.065 * b;
+            let side_x = (qb.0.abs() - 0.040 * b).abs();
+            let dd = V2(side_x, ring).len() - 0.010 * b;
+            if qb.1 < -0.12 * b && qb.1 > -0.62 * b {
+                bc = bc.mix(V3(0.92, 0.92, 0.92), (1.0 - smoothstep(-aa, aa, dd)) * 0.85);
+            }
+        }
+        c_body = over(c_body, bc, 1.0 - smoothstep(-aa, aa, d_body));
+    }
+
+    let a_base = V2(0.018, 0.21 * b);
+    let d_ant = if p.side {
+        let t1 = V2(0.17, 0.64 * b);
+        let t2 = V2(0.08, 0.66 * b);
+        (seg(qb, a_base, t1).min(seg(qb, a_base, t2)) - 0.0085)
+            .min(qb.sub(t1).len().min(qb.sub(t2).len()) - 0.020)
+    } else {
+        let qa = V2(qb.0.abs(), qb.1);
+        let tip = V2(0.17, 0.62 * b);
+        (seg(qa, a_base, tip) - 0.0085).min(qa.sub(tip).len() - 0.020)
+    };
+    if d_ant < aa {
+        c_body = over(c_body, BLACK, 1.0 - smoothstep(-aa, aa, d_ant));
+    }
+    c_body
 }
 
 fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
@@ -708,77 +1152,66 @@ fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
         }
     }
 
-    let (qf, qh, aw) = if p.side {
-        (
-            PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.06)),
-            PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.30)),
-            aa,
-        )
-    } else {
-        let sp = p.span.max(0.07);
-        let qw = V2(q.0.abs() / sp, q.1);
-        (qw, qw, aa / sp.max(0.18))
-    };
-    let dh = hind_sd(qh, v);
-    if dh < aw {
-        let c = hind_color(qh, v, p.side, dh, aw, p.seed).mul(p.light);
-        acc = over(acc, c, 1.0 - smoothstep(-aw, aw, dh));
-    }
-    let df = fore_sd(qf, v);
-    if df < aw {
-        let c = fore_color(qf, v, p.side, df, aw, p.seed).mul(p.light);
-        acc = over(acc, c, 1.0 - smoothstep(-aw, aw, df));
-    }
-
-    let d_head = q.sub(V2(0.0, 0.17 * b)).len() - 0.056 * b;
-    let d_thx = sd_ellipse(q.sub(V2(0.0, 0.04 * b)), V2(0.078, 0.13).mul(b));
-    let d_abd = sd_ellipse(q.sub(V2(0.0, -0.37 * b)), V2(0.054, 0.30).mul(b));
-    let d_body = d_head.min(d_thx).min(d_abd);
-    if d_body < aa {
-        let cyl = (1.0 - q.0.abs() / (0.08 * b)).clamp(0.0, 1.0);
-        let mut bc = BLACK.add(V3(0.10, 0.09, 0.09).mul(cyl * cyl));
-        if d_head.min(d_thx) < 0.0 {
-            let cell_sz = 0.040 * b;
-            let g = q.mul(1.0 / cell_sz);
-            let gi = V2(g.0.floor(), g.1.floor());
-            let gf = V2(fract(g.0) - 0.5, fract(g.1) - 0.5);
-            let hh = hash01(
-                p.seed ^ 0x51,
-                ((gi.0 as i32 + 64) as u32)
-                    .wrapping_mul(131)
-                    .wrapping_add((gi.1 as i32 + 64) as u32),
-            );
-            if hh < 0.50 {
-                let dd = (gf.len() - 0.22) * cell_sz;
-                bc = bc.mix(V3(0.96, 0.96, 0.96), 1.0 - smoothstep(-aa, aa, dd));
-            }
-        } else if d_abd < 0.0 {
-            let fy = (q.1 + 0.14 * b) / (0.065 * b);
-            let ring = (fract(fy) - 0.5).abs() * 0.065 * b;
-            let side_x = (q.0.abs() - 0.040 * b).abs();
-            let dd = V2(side_x, ring).len() - 0.010 * b;
-            if q.1 < -0.12 * b && q.1 > -0.62 * b {
-                bc = bc.mix(V3(0.92, 0.92, 0.92), (1.0 - smoothstep(-aa, aa, dd)) * 0.85);
-            }
+    if p.side {
+        let qf = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.06));
+        let qh = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.30));
+        let dh = hind_sd(qh, v);
+        if dh < aa {
+            let c = hind_color(qh, v, true, dh, aa, p.seed).mul(p.light);
+            acc = over(acc, c, 1.0 - smoothstep(-aa, aa, dh));
         }
-        acc = over(acc, bc, 1.0 - smoothstep(-aa, aa, d_body));
+        let df = fore_sd(qf, v);
+        if df < aa {
+            let c = fore_color(qf, v, true, df, aa, p.seed).mul(p.light);
+            acc = over(acc, c, 1.0 - smoothstep(-aa, aa, df));
+        }
+        let c_body = shade_body_and_antennae(q, p, b, aa);
+        return premul_over(c_body, acc);
     }
 
-    let a_base = V2(0.018, 0.21 * b);
-    let d_ant = if p.side {
-        let t1 = V2(0.17, 0.64 * b);
-        let t2 = V2(0.08, 0.66 * b);
-        (seg(q, a_base, t1).min(seg(q, a_base, t2)) - 0.0085)
-            .min(q.sub(t1).len().min(q.sub(t2).len()) - 0.020)
-    } else {
-        let qa = V2(q.0.abs(), q.1);
-        let tip = V2(0.17, 0.62 * b);
-        (seg(qa, a_base, tip) - 0.0085).min(qa.sub(tip).len() - 0.020)
-    };
-    if d_ant < aa {
-        acc = over(acc, BLACK, 1.0 - smoothstep(-aa, aa, d_ant));
-    }
-    acc
+    // Top-view 2.5D aeroelastic wing evaluation in back-to-front roll order
+    let neg_sh = SHADOW_DIR.neg();
+    let key_l = V3(neg_sh.dot(p.dorsal), neg_sh.dot(p.head), 1.25).norm();
+    let hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
+    let hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
+    let sweep_extra = MON_FLEX * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+
+    let far_sgn = if p.roll >= 0.0 { 1.0 } else { -1.0 };
+    let near_sgn = -far_sgn;
+    let (c_far, _, _) = eval_wing_side_25d(
+        q,
+        far_sgn,
+        p,
+        v,
+        aa,
+        hind_omega,
+        hind_alpha,
+        sweep_extra,
+        key_l,
+    );
+    let (c_near, z_near, wx_near) = eval_wing_side_25d(
+        q,
+        near_sgn,
+        p,
+        v,
+        aa,
+        hind_omega,
+        hind_alpha,
+        sweep_extra,
+        key_l,
+    );
+
+    let qb = V2(
+        q.0 + 0.012 * p.roll.sin(),
+        q.1 / (p.pitch * 0.65).cos().max(0.5),
+    );
+    let c_body = shade_body_and_antennae(qb, p, b, aa);
+    let over_body =
+        smoothstep(0.22, 0.44, z_near) * smoothstep(0.04, 0.16, wx_near - MON_X_HINGE);
+    let body_over_wings = premul_over(c_body, premul_over(c_near, c_far));
+    let near_over_body = premul_over(c_near, premul_over(c_body, c_far));
+    let top_comp = body_over_wings.mix(near_over_body, over_body);
+    premul_over(top_comp, acc)
 }
 
 fn edge_point(pick: f32, along: f32, cum: [f32; 4], vp: V2, m: f32) -> V2 {
@@ -833,26 +1266,59 @@ impl Path {
     }
 }
 
-/// `(span, light, bob)` for flapping flight with occasional glides.
-fn flap(t: f32, seed: u32) -> (f32, f32, f32) {
+#[derive(Debug, Clone, Copy)]
+struct FlapState {
+    fore_elev: f32,
+    hind_elev: f32,
+    fore_omega: f32,
+    fore_alpha: f32,
+    pitch: f32,
+    lift_bob: f32,
+    surge: f32,
+    glide: f32,
+}
+
+/// Asymmetric 2.5D wingbeat, phase-lagged hindwing & quadrature angular velocity/acceleration.
+fn flap(t: f32, seed: u32) -> FlapState {
     let freq = mix(2.9, 4.1, hash01(seed, 21));
-    let ph = t * freq * TAU + hash01(seed, 22) * TAU;
+    let ph = t * freq * TAU
+        + hash01(seed, 22) * TAU
+        + 0.44 * (t * 1.17 + hash01(seed, 43) * TAU).sin();
     let gl = 0.5
         + 0.5
             * (t * 0.53 + hash01(seed, 23) * 9.0).sin()
             * (t * 0.21 + hash01(seed, 24) * 5.0).cos();
     let glide = smoothstep(0.58, 0.86, gl);
-    let wave = (0.5 + 0.5 * ph.sin()).powf(0.85);
-    let elev = mix(
-        mix(-0.32, 1.42, wave),
-        0.16 + 0.05 * (ph * 0.25).sin(),
+
+    let skew = 0.275;
+    let ph_f = ph - skew * ph.sin();
+    let dph_f = 1.0 - skew * ph.cos();
+    let wave_f = (0.5 + 0.5 * ph_f.sin()).clamp(0.0, 1.0).powf(0.85);
+    let glide_dihedral = 0.34 + 0.05 * (ph * 0.25).sin();
+    let fore_elev = mix(mix(-0.36, 1.38, wave_f), glide_dihedral, glide);
+    let fore_omega = (ph_f.cos() * dph_f).clamp(-1.15, 1.15) * (1.0 - glide);
+    let fore_alpha = (-ph_f.sin() * dph_f).clamp(-1.15, 1.15) * (1.0 - glide);
+
+    let ph_b = ph - 0.513;
+    let ph_h = ph_b - skew * ph_b.sin();
+    let wave_h = (0.5 + 0.5 * ph_h.sin()).clamp(0.0, 1.0).powf(0.85);
+    let hind_elev = mix(mix(-0.34, 1.32, wave_h), glide_dihedral - 0.05, glide);
+
+    let lift_bob = (ph_f + 1.15).sin() * (1.0 - glide);
+    let surge = -(ph_f + 0.35).cos() * (1.0 - glide);
+    let pitch_osc = (ph_f + 0.55).sin() * (1.0 - glide);
+    let pitch = (0.26 + 0.10 * pitch_osc - 0.06 * glide) * 1.20;
+
+    FlapState {
+        fore_elev,
+        hind_elev,
+        fore_omega,
+        fore_alpha,
+        pitch,
+        lift_bob,
+        surge,
         glide,
-    );
-    (
-        elev.cos().max(0.07),
-        0.84 + 0.20 * (elev - 0.30).cos(),
-        (ph + 1.2).sin() * (1.0 - glide),
-    )
+    }
 }
 
 fn bask(t: f32, seed: u32) -> (f32, f32) {
@@ -861,8 +1327,40 @@ fn bask(t: f32, seed: u32) -> (f32, f32) {
         .sin()
         .max(0.0)
         .powf(18.0);
-    let elev = 0.10 + 0.10 * slow + 1.25 * spike;
-    (elev.cos().max(0.07), 0.84 + 0.20 * (elev - 0.30).cos())
+    let bask_elev = 0.14 + 0.10 * slow + 1.22 * spike;
+    (bask_elev, bask_elev - 0.04)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_flight_frame(
+    p: &mut Pose,
+    path: &Path,
+    u_path: f32,
+    u_dir: f32,
+    fl: &FlapState,
+    t: f32,
+    key: u32,
+    flight_w: f32,
+) -> f32 {
+    let d0 = path.dir(u_path - 0.015);
+    let d1 = path.dir(u_path + 0.015);
+    let curv = d0.0 * d1.1 - d0.1 * d1.0;
+    let roll = (curv * 9.5 + 0.08 * (t * 2.3 + hash01(key, 44) * TAU).sin())
+        .clamp(-0.46, 0.46)
+        * 1.20;
+    let lat_wobble = (t * 3.4 + hash01(key, 45) * TAU).sin() * (1.0 - 0.6 * fl.glide);
+    let yaw = 0.055 * lat_wobble * flight_w;
+    p.set_top_frame(rot(path.dir(u_dir), yaw));
+    let offset = p
+        .head
+        .mul(0.055 * p.scale * fl.surge)
+        .add(p.dorsal.mul(0.03 * p.scale * lat_wobble))
+        .add(V2(
+            0.0,
+            (-0.085 * fl.lift_bob + 0.07 * fl.glide) * p.scale,
+        ));
+    p.pos = path.at(u_path).add(offset.mul(flight_w));
+    roll
 }
 
 #[inline]
@@ -885,15 +1383,17 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 /// Returns up to two poses (flight + perch during landing / take-off cross-fades).
 fn slot_poses(
     slot: u32,
+    flock_seed: u32,
     t: f32,
     vp: V2,
     base_px: f32,
     irreg: f32,
     icon: Option<[f32; 4]>,
 ) -> ([Pose; 2], usize) {
-    let (cyc, f) = cycle(slot, t);
-    let key = cycle_key(slot, cyc);
-    let per = period(slot);
+    let sid = slot_id(slot, flock_seed);
+    let (cyc, f) = cycle_seeded(slot, flock_seed, t);
+    let key = cycle_key(sid, cyc);
+    let per = period(sid);
     let mut p0 = Pose::blank(key);
     let mut p1 = Pose::blank(key);
 
@@ -959,13 +1459,16 @@ fn slot_poses(
             k: wav_k,
             ph: wav_ph,
         };
-        let (span, light, bob) = flap(t, key);
+        let fl = flap(t, key);
         p0.z = z_cyc;
         p0.scale = s_entry;
-        p0.pos = path.at(u).add(V2(0.0, -0.10 * p0.scale * bob));
-        p0.set_top_frame(path.dir(u));
-        p0.span = span;
-        p0.light = light;
+        let roll = apply_flight_frame(&mut p0, &path, u, u, &fl, t, key, 1.0);
+        p0.fore_elev = fl.fore_elev;
+        p0.hind_elev = fl.hind_elev;
+        p0.fore_omega = fl.fore_omega;
+        p0.fore_alpha = fl.fore_alpha;
+        p0.roll = roll;
+        p0.pitch = fl.pitch;
         p0.set_flight_shadow();
         return ([p0, p1], 1);
     }
@@ -1058,25 +1561,28 @@ fn slot_poses(
     if f < t_in {
         let u = f / t_in;
         let s = 1.0 - (1.0 - u) * (1.0 - u);
-        let (fspan, flight_light, bob) = flap(t, key);
+        let fl = flap(t, key);
         let settle = smoothstep(0.80, 1.0, u);
+        let flight_w = 1.0 - settle;
         p0.z = mix(z_cyc, z_land, s);
         p0.scale = mix(s_entry, s_land, s);
-        p0.pos = path_in
-            .at(s)
-            .add(V2(0.0, -0.10 * p0.scale * bob * (1.0 - settle)));
-        p0.set_top_frame(path_in.dir(s.min(0.995)));
-        let (bspan, blight) = bask(t, key);
-        p0.span = if side_perch {
-            fspan
+        let roll = apply_flight_frame(&mut p0, &path_in, s, s.min(0.995), &fl, t, key, flight_w);
+        let (b_fore, b_hind) = bask(t, key);
+        if side_perch {
+            p0.fore_elev = fl.fore_elev;
+            p0.hind_elev = fl.hind_elev;
+            p0.fore_omega = fl.fore_omega;
+            p0.fore_alpha = fl.fore_alpha;
+            p0.roll = roll * flight_w;
+            p0.pitch = fl.pitch;
         } else {
-            mix(fspan, bspan, settle)
-        };
-        p0.light = if side_perch {
-            flight_light
-        } else {
-            mix(flight_light, blight, settle)
-        };
+            p0.fore_elev = mix(fl.fore_elev, b_fore, settle);
+            p0.hind_elev = mix(fl.hind_elev, b_hind, settle);
+            p0.fore_omega = fl.fore_omega * flight_w;
+            p0.fore_alpha = fl.fore_alpha * flight_w;
+            p0.roll = roll * flight_w;
+            p0.pitch = mix(fl.pitch, 0.22, settle);
+        }
         p0.set_flight_shadow();
         p0.shadow = mix(p0.shadow, perch.shadow, settle);
         p0.shadow_off = p0.shadow_off.mix(perch.shadow_off, settle);
@@ -1098,32 +1604,40 @@ fn slot_poses(
             let mut a = lerp_angle(land_ang, rest, smoothstep(0.0, 0.18, u));
             a = lerp_angle(a, take_ang, smoothstep(0.86, 1.0, u));
             p0.set_top_frame(dir_from_angle(a));
-            let (bspan, blight) = bask(t, key);
-            p0.span = bspan;
-            p0.light = blight;
+            let (b_fore, b_hind) = bask(t, key);
+            p0.fore_elev = b_fore;
+            p0.hind_elev = b_hind;
+            p0.fore_omega = 0.0;
+            p0.fore_alpha = 0.0;
+            p0.roll = 0.0;
+            p0.pitch = 0.22;
         }
         return ([p0, p1], 1);
     }
 
     let u = (f - t_in - t_perch) / t_out;
     let s = u * u;
-    let (fspan, flight_light, bob) = flap(t, key);
+    let fl = flap(t, key);
     let lift = smoothstep(0.0, 0.20, u);
     p0.z = mix(z_land, z_out, s);
     p0.scale = mix(s_land, s_exit, s);
-    p0.pos = path_out.at(s).add(V2(0.0, -0.10 * p0.scale * bob * lift));
-    p0.set_top_frame(path_out.dir(s.max(0.005)));
-    let (bspan, blight) = bask(t, key);
-    p0.span = if side_perch {
-        fspan
+    let roll = apply_flight_frame(&mut p0, &path_out, s, s.max(0.005), &fl, t, key, lift);
+    let (b_fore, b_hind) = bask(t, key);
+    if side_perch {
+        p0.fore_elev = fl.fore_elev;
+        p0.hind_elev = fl.hind_elev;
+        p0.fore_omega = fl.fore_omega;
+        p0.fore_alpha = fl.fore_alpha;
+        p0.roll = roll * lift;
+        p0.pitch = fl.pitch;
     } else {
-        mix(bspan, fspan, lift)
-    };
-    p0.light = if side_perch {
-        flight_light
-    } else {
-        mix(blight, flight_light, lift)
-    };
+        p0.fore_elev = mix(b_fore, fl.fore_elev, lift);
+        p0.hind_elev = mix(b_hind, fl.hind_elev, lift);
+        p0.fore_omega = fl.fore_omega * lift;
+        p0.fore_alpha = fl.fore_alpha * lift;
+        p0.roll = roll * lift;
+        p0.pitch = mix(0.22, fl.pitch, lift);
+    }
     p0.set_flight_shadow();
     p0.shadow = mix(perch.shadow, p0.shadow, lift);
     p0.shadow_off = perch.shadow_off.mix(p0.shadow_off, lift);
@@ -1143,7 +1657,7 @@ fn render_pose(px: V2, p: &Pose, irreg: f32, eff_int: f32) -> V4 {
     }
     let d = px.sub(p.pos);
     let s = p.scale.max(1.0);
-    let reach = s * if p.chrys { 2.1 } else { 1.45 } + p.shadow_off.len() + 4.0;
+    let reach = s * if p.chrys { 2.1 } else { 1.60 } + p.shadow_off.len() + 4.0;
     if d.dot(d) > reach * reach {
         return V4::default();
     }
@@ -1221,6 +1735,21 @@ pub fn evaluate_global_monarchs(
     params: MonarchParams,
     perch_icons: &[Option<[f32; 4]>; MAX_SLOTS],
 ) -> [f32; 4] {
+    evaluate_global_monarchs_seeded(lx, ly, w, h, t_sec, params, perch_icons, 0)
+}
+
+/// Per-flock seeded variant of [`evaluate_global_monarchs`].
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_global_monarchs_seeded(
+    lx: f32,
+    ly: f32,
+    w: f32,
+    h: f32,
+    t_sec: f32,
+    params: MonarchParams,
+    perch_icons: &[Option<[f32; 4]>; MAX_SLOTS],
+    flock_seed: u32,
+) -> [f32; 4] {
     let eff_int = params.intensity.clamp(0.12, 1.0);
     let dens = normalized_density(params.density);
     let irreg = params.variation.clamp(0.0, 1.0);
@@ -1232,7 +1761,7 @@ pub fn evaluate_global_monarchs(
 
     let mut acc = V4::default();
     for (i, icon) in perch_icons.iter().enumerate().take(n) {
-        let (poses, np) = slot_poses(i as u32, t_sec, vp, base_px, irreg, *icon);
+        let (poses, np) = slot_poses(i as u32, flock_seed, t_sec, vp, base_px, irreg, *icon);
         for pose in poses.iter().take(np) {
             let c = render_pose(px, pose, irreg, eff_int);
             acc = V4(
@@ -1257,26 +1786,32 @@ pub fn evaluate_global_monarchs(
 fn pack_pose(p: &Pose, origin: V2) -> SdfPrimitiveInstance {
     let pos = p.pos.add(origin);
     let anchor = p.anchor.add(origin);
+    let mat_id = ShaderMaterialId::GlobalMonarchButterflies as u32 as f32;
+    let (start_w, end_y, border_x, params) = if p.side {
+        (1.0, p.sweep, p.light, [0.0, 0.0, 0.0, mat_id])
+    } else {
+        (
+            p.fore_elev,
+            p.hind_elev,
+            p.fore_omega,
+            [2.0 + p.fore_alpha, 2.0 + p.roll, p.pitch, mat_id],
+        )
+    };
     SdfPrimitiveInstance {
         // Zero-area rect & clip: the record itself never rasterizes any fragment.
         rect: [0.0; 4],
         corner_radii: [pos.0, pos.1, p.head.0, p.head.1],
         clip_rect: [0.0; 4],
-        fill_color_start: [p.dorsal.0, p.dorsal.1, p.scale, p.span],
-        fill_color_end: [if p.side { 1.0 } else { 0.0 }, p.sweep, p.z, p.alpha],
+        fill_color_start: [p.dorsal.0, p.dorsal.1, p.scale, start_w],
+        fill_color_end: [if p.side { 1.0 } else { 0.0 }, end_y, p.z, p.alpha],
         border_color: [
-            p.light,
+            border_x,
             if p.chrys { 1.0 } else { 0.0 },
             if p.legs { 1.0 } else { 0.0 },
             p.seed as f32,
         ],
         shadow_color: [anchor.0, anchor.1, p.shadow, p.shadow_off.len()],
-        params: [
-            0.0,
-            0.0,
-            0.0,
-            ShaderMaterialId::GlobalMonarchButterflies as u32 as f32,
-        ],
+        params,
     }
 }
 
@@ -1290,6 +1825,17 @@ pub fn pose_instances(
     params: MonarchParams,
     perch_icons: &[Option<[f32; 4]>; MAX_SLOTS],
 ) -> Vec<SdfPrimitiveInstance> {
+    pose_instances_seeded(overlay_rect, t_sec, params, perch_icons, 0)
+}
+
+/// Per-flock seeded variant of [`pose_instances`].
+pub fn pose_instances_seeded(
+    overlay_rect: [f32; 4],
+    t_sec: f32,
+    params: MonarchParams,
+    perch_icons: &[Option<[f32; 4]>; MAX_SLOTS],
+    flock_seed: u32,
+) -> Vec<SdfPrimitiveInstance> {
     let origin = V2(overlay_rect[0], overlay_rect[1]);
     let vp = V2(overlay_rect[2].max(1.0), overlay_rect[3].max(1.0));
     let dens = normalized_density(params.density);
@@ -1298,7 +1844,7 @@ pub fn pose_instances(
     let mut out = Vec::with_capacity(MAX_POSES);
     for (i, icon) in perch_icons.iter().enumerate().take(active_slots(dens)) {
         let local_icon = icon.map(|r| [r[0] - origin.0, r[1] - origin.1, r[2], r[3]]);
-        let (poses, np) = slot_poses(i as u32, t_sec, vp, base_px, irreg, local_icon);
+        let (poses, np) = slot_poses(i as u32, flock_seed, t_sec, vp, base_px, irreg, local_icon);
         for pose in poses.iter().take(np) {
             if pose.alpha > 0.003 && out.len() < MAX_POSES {
                 out.push(pack_pose(pose, origin));
@@ -1316,13 +1862,25 @@ pub fn butterfly_positions(
     params: MonarchParams,
     perch_icons: &[Option<[f32; 4]>; MAX_SLOTS],
 ) -> Vec<(usize, [f32; 2], f32)> {
+    butterfly_positions_seeded(w, h, t_sec, params, perch_icons, 0)
+}
+
+/// Per-flock seeded variant of [`butterfly_positions`].
+pub fn butterfly_positions_seeded(
+    w: f32,
+    h: f32,
+    t_sec: f32,
+    params: MonarchParams,
+    perch_icons: &[Option<[f32; 4]>; MAX_SLOTS],
+    flock_seed: u32,
+) -> Vec<(usize, [f32; 2], f32)> {
     let dens = normalized_density(params.density);
     let irreg = params.variation.clamp(0.0, 1.0);
     let vp = V2(w.max(1.0), h.max(1.0));
     let base_px = 0.072 * vp.0.min(vp.1).max(280.0) * params.size_scale.clamp(0.40, 2.00);
     let mut out = Vec::new();
     for (i, icon) in perch_icons.iter().enumerate().take(active_slots(dens)) {
-        let (poses, np) = slot_poses(i as u32, t_sec, vp, base_px, irreg, *icon);
+        let (poses, np) = slot_poses(i as u32, flock_seed, t_sec, vp, base_px, irreg, *icon);
         if np > 0 {
             let p = if np == 2 && poses[1].alpha > poses[0].alpha {
                 &poses[1]
@@ -1532,6 +2090,10 @@ mod tests {
             for r in &recs {
                 assert_eq!(r.rect, [0.0; 4]);
                 assert_eq!(r.clip_rect, [0.0; 4]);
+                assert!(r.params[0] >= 0.0, "params[0] must stay non-negative");
+                assert!(r.params[1] >= 0.0, "params[1] must stay non-negative");
+                let halo = r.params[1] * 2.5 + r.params[0] + 3.0;
+                assert!(halo > 0.0, "pose halo must stay positive so records never rasterize");
                 assert_eq!(r.border_color[3].fract(), 0.0);
                 assert!(r.border_color[3] < 16_777_216.0);
                 assert!(r.fill_color_start[2] > 1.0, "scale must be positive");
@@ -1555,5 +2117,21 @@ mod tests {
             icon_perched > 0,
             "some butterflies must perch on or hang from icon edges"
         );
+    }
+
+    #[test]
+    fn distinct_flock_seeds_produce_independent_per_screen_flocks() {
+        let params = MonarchParams {
+            density: 0.85,
+            ..Default::default()
+        };
+        let p0 = butterfly_positions_seeded(412.0, 860.0, 4.2, params, &NONE, 0);
+        let p0_default = butterfly_positions(412.0, 860.0, 4.2, params, &NONE);
+        assert_eq!(p0, p0_default, "flock_seed == 0 must match default unseeded behavior");
+
+        let p1 = butterfly_positions_seeded(412.0, 860.0, 4.2, params, &NONE, 1);
+        let p2 = butterfly_positions_seeded(412.0, 860.0, 4.2, params, &NONE, 2);
+        assert_ne!(p1, p2, "different home screen flock seeds must yield distinct butterfly positions");
+        assert_ne!(p0, p1, "seeded screen flock must differ from seed 0");
     }
 }

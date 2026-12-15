@@ -1824,6 +1824,85 @@ impl ElectricJellyfishField {
     }
 }
 
+/// Multi-layered fire & ember palette matching `eval_complex_fire_palette` in `sdf_uber.frag`:
+/// `brightness` sweeps `0.10` (dark high-dynamic-range embers) -> `0.50` (`flame_tongue`) -> `1.00` (`flame_bonfire`).
+#[inline]
+pub fn eval_complex_fire_palette(
+    body_heat: f32,
+    swirl: f32,
+    smoke_veil: f32,
+    highlight: f32,
+    brightness: f32,
+    intensity: f32,
+) -> Color {
+    let b = brightness.clamp(0.08, 1.05);
+    let low_k = ((0.50 - b) / 0.40).clamp(0.0, 1.0);
+    let high_k = ((b - 0.50) / 0.50).clamp(0.0, 1.0);
+    let int_t = ((intensity.clamp(0.08, 1.15) - 0.10) / 0.90).clamp(0.0, 1.0);
+
+    let stop0 = Color::rgba(0.42, 0.038, 0.008, 1.0)
+        .lerp(Color::rgba(0.10, 0.006, 0.003, 1.0), low_k)
+        .lerp(Color::rgba(0.48, 0.048, 0.010, 1.0), high_k);
+    let stop1 = Color::rgba(0.86, 0.200, 0.018, 1.0)
+        .lerp(Color::rgba(0.44, 0.045, 0.008, 1.0), low_k)
+        .lerp(Color::rgba(0.94, 0.260, 0.024, 1.0), high_k);
+    let stop2 = Color::rgba(1.00, 0.480, 0.035, 1.0)
+        .lerp(Color::rgba(0.84, 0.190, 0.018, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.580, 0.065, 1.0), high_k);
+    let stop3 = Color::rgba(1.00, 0.720, 0.095, 1.0)
+        .lerp(Color::rgba(0.98, 0.440, 0.045, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.840, 0.220, 1.0), high_k);
+
+    let heat_curve = (1.02 + (1.52 - 1.02) * low_k) * (1.0 - high_k) + 0.86 * high_k;
+    let h = (body_heat.clamp(0.0, 1.0).powf(heat_curve) * (0.98 + 0.02 * int_t)).clamp(0.0, 1.0);
+    let mut core = if h < 0.34 {
+        stop0.lerp(stop1, h / 0.34)
+    } else if h < 0.68 {
+        stop1.lerp(stop2, (h - 0.34) / 0.34)
+    } else {
+        stop2.lerp(stop3, (h - 0.68) / 0.32)
+    };
+
+    let ruby_undertone = Color::rgba(0.46, 0.032, 0.018, 1.0)
+        .lerp(Color::rgba(0.14, 0.008, 0.008, 1.0), low_k);
+    let tangerine_eddy = Color::rgba(1.00, 0.440, 0.035, 1.0)
+        .lerp(Color::rgba(1.00, 0.700, 0.120, 1.0), high_k);
+    core = core.lerp(
+        ruby_undertone,
+        ((1.0 - swirl) * 0.22 * (1.0 - 0.25 * high_k)).clamp(0.0, 0.24),
+    );
+    core = core.lerp(
+        tangerine_eddy,
+        ((swirl - 0.48) * 0.46 * (1.0 - 0.25 * low_k)).clamp(0.0, 0.25),
+    );
+
+    let dark_garnet = Color::rgba(0.22, 0.018, 0.006, 1.0)
+        .lerp(Color::rgba(0.06, 0.005, 0.003, 1.0), low_k);
+    let veil_strength = (0.26 + (0.58 - 0.26) * low_k) * (1.0 - high_k) + 0.20 * high_k;
+    core = core.lerp(dark_garnet, (smoke_veil * veil_strength).clamp(0.0, 0.60));
+
+    let hl_exp = (1.05 + (1.32 - 1.05) * low_k) * (1.0 - high_k) + 0.96 * high_k;
+    let hl_gain = (0.92 + (0.90 - 0.92) * low_k) * (1.0 - high_k) + 1.00 * high_k;
+    let hl = (highlight.clamp(0.0, 1.0).powf(hl_exp) * hl_gain).clamp(0.0, 1.0);
+    let hl_mid = Color::rgba(1.00, 0.72, 0.09, 1.0)
+        .lerp(Color::rgba(1.00, 0.56, 0.06, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.78, 0.12, 1.0), high_k);
+    let hl_peak = Color::rgba(1.00, 0.92, 0.30, 1.0)
+        .lerp(Color::rgba(1.00, 0.86, 0.22, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.98, 0.78, 1.0), high_k);
+    let hl_col = hl_mid.lerp(hl_peak, smoothstep_f32(0.28, 0.86, hl));
+    core = core.lerp(hl_col, (hl * (0.90 + 0.08 * high_k)).clamp(0.0, 0.98));
+
+    let lum_scale = (0.98 + 0.02 * int_t)
+        * ((1.00 + (0.94 - 1.00) * low_k) * (1.0 - high_k) + 1.05 * high_k);
+    Color::rgba(
+        (core.r * lum_scale).clamp(0.0, 1.0),
+        (core.g * lum_scale).clamp(0.0, 1.0),
+        (core.b * lum_scale).clamp(0.0, 1.0),
+        1.0,
+    )
+}
+
 /// Evaluates the foreground color and effective alpha `(fg_rgb, eff_alpha)` of an
 /// `SdfPrimitiveInstance` at `(px, py)` independent of the underlying backdrop pixel.
 /// The final composited pixel is `backdrop_color.lerp(fg_rgb, eff_alpha)`.
@@ -1861,15 +1940,26 @@ pub fn evaluate_sdf_instance_foreground(
         || border_effect == BorderShaderEffect::GentleSmokeBorder
         || material_id == ShaderMaterialId::ProceduralFire as u32
         || material_id == ShaderMaterialId::GentleSmoke as u32;
+    let is_theme_ctrl_clip = border_effect == BorderShaderEffect::None
+        && material_id != ShaderMaterialId::ProceduralFire as u32
+        && border_w > 0.0
+        && inst.border_color[0] > 0.80
+        && inst.border_color[1] < 0.22
+        && inst.border_color[2] < 0.22;
     let mut c_min_x = inst.clip_rect[0];
     let mut c_min_y = inst.clip_rect[1];
     let mut c_max_x = inst.clip_rect[0] + inst.clip_rect[2];
     let mut c_max_y = inst.clip_rect[1] + inst.clip_rect[3];
     if clip_is_self && ext_halo {
-        c_min_x -= 36.0;
-        c_min_y -= if rises_up { 96.0 } else { 36.0 };
-        c_max_x += 36.0;
-        c_max_y += 36.0;
+        c_min_x -= 52.0;
+        c_min_y -= if rises_up { 128.0 } else { 52.0 };
+        c_max_x += 52.0;
+        c_max_y += 52.0;
+    } else if clip_is_self && is_theme_ctrl_clip {
+        c_min_x -= 24.0;
+        c_min_y -= 28.0;
+        c_max_x += 24.0;
+        c_max_y += 24.0;
     }
     if px < c_min_x || px > c_max_x || py < c_min_y || py > c_max_y {
         return (Color::TRANSPARENT, 0.0);
@@ -1892,16 +1982,20 @@ pub fn evaluate_sdf_instance_foreground(
     let has_prismatic_border = border_effect == BorderShaderEffect::PrismaticAuraBorder;
     let has_candle_border = border_effect == BorderShaderEffect::CandlelightRimBorder;
     let has_frost_border = border_effect == BorderShaderEffect::FrostCrystalBorder;
+    let is_theme_control_fire = !has_smoke_border
+        && !has_prismatic_border
+        && !has_candle_border
+        && !has_frost_border
+        && border_effect == BorderShaderEffect::None
+        && material_id != ShaderMaterialId::ProceduralFire as u32
+        && border_w > 0.0
+        && (material_id == ShaderMaterialId::ObsidianNeonPulse as u32
+            || (inst.border_color[0] > 0.80
+                && inst.border_color[1] < 0.22
+                && inst.border_color[2] < 0.22));
     let has_fire_border = border_effect == BorderShaderEffect::FireBorder
         || material_id == ShaderMaterialId::ProceduralFire as u32
-        || (!has_smoke_border
-            && !has_prismatic_border
-            && !has_candle_border
-            && !has_frost_border
-            && border_effect != BorderShaderEffect::PulsingFieryBorder
-            && border_w > 0.0
-            && (material_id == ShaderMaterialId::ObsidianNeonPulse as u32
-                || (inst.border_color[0] > 0.9 && inst.border_color[1] < 0.20)));
+        || is_theme_control_fire;
     let has_pulsing_fiery_border = border_effect == BorderShaderEffect::PulsingFieryBorder
         || (!has_smoke_border
             && !has_fire_border
@@ -1911,7 +2005,15 @@ pub fn evaluate_sdf_instance_foreground(
             && border_w > 0.0
             && material_id != ShaderMaterialId::StandardSdf as u32);
 
+    let mut dist_gain = 0.50_f32;
+    let mut bright_gain = 0.50_f32;
     let glow_gain = if material_id == ShaderMaterialId::IconAtlas as u32 {
+        if inst.fill_color_end[3] > 0.01 {
+            dist_gain = inst.fill_color_end[3].clamp(0.08, 1.15);
+        }
+        if (inst.border_color[0] - 0.25).abs() < 0.06 && (inst.border_color[2] - 0.75).abs() < 0.06 {
+            bright_gain = inst.border_color[1].clamp(0.08, 1.05);
+        }
         if inst.fill_color_end[2] > 0.01 {
             inst.fill_color_end[2].clamp(0.08, 1.15)
         } else {
@@ -1919,7 +2021,17 @@ pub fn evaluate_sdf_instance_foreground(
         }
     } else if border_effect != BorderShaderEffect::None
         || material_id == ShaderMaterialId::ColorCyclingGlowbar as u32
+        || has_fire_border
+        || has_pulsing_fiery_border
     {
+        if material_id < 14 {
+            if inst.corner_radii[3] < -0.01 {
+                dist_gain = (-inst.corner_radii[3]).clamp(0.08, 1.15);
+            }
+            if inst.corner_radii[2] < -0.01 {
+                bright_gain = (-inst.corner_radii[2]).clamp(0.08, 1.05);
+            }
+        }
         if inst.border_color[3] > 0.01 {
             inst.border_color[3].clamp(0.08, 1.15)
         } else {
@@ -1928,6 +2040,12 @@ pub fn evaluate_sdf_instance_foreground(
     } else if material_id == ShaderMaterialId::ProceduralFire as u32
         || material_id == ShaderMaterialId::GentleSmoke as u32
     {
+        if inst.corner_radii[3] < -0.01 {
+            dist_gain = (-inst.corner_radii[3]).clamp(0.08, 1.15);
+        }
+        if inst.corner_radii[2] < -0.01 {
+            bright_gain = (-inst.corner_radii[2]).clamp(0.08, 1.05);
+        }
         if inst.border_color[3] > 0.01 && border_w > 0.01 {
             inst.border_color[3].clamp(0.08, 1.15)
         } else {
@@ -1935,6 +2053,21 @@ pub fn evaluate_sdf_instance_foreground(
         }
     } else {
         0.80
+    };
+    let dist_t = ((dist_gain - 0.10) / 0.90).clamp(0.0, 1.0);
+    let reach_mul = if material_id < 14 || has_fire_border {
+        0.025 + 0.895 * dist_t.powf(0.90)
+    } else {
+        0.55 + 0.90 * dist_gain
+    };
+    let ctrl_reach_mul = 0.018 + 0.830 * dist_t.powf(0.96);
+    let fire_min_dist_vis = 0.20 + (1.00 - 0.20) * smoothstep_f32(0.0, 0.22, dist_t);
+    let fire_int_t = ((glow_gain - 0.10) / 0.90).clamp(0.0, 1.0);
+    let fire_alpha_scale = (0.12 + (1.00 - 0.12) * fire_int_t.powf(0.86)) * fire_min_dist_vis;
+    let other_bright_mul = if bright_gain <= 0.50 {
+        0.64 + (1.00 - 0.64) * ((bright_gain - 0.10) / 0.40).clamp(0.0, 1.0)
+    } else {
+        1.00 + (1.32 - 1.00) * ((bright_gain - 0.50) / 0.50).clamp(0.0, 1.0)
     };
 
     // Outside the SDF boundary: evaluate consistent analytic drop shadow + optional external fire/smoke/glowbar corona
@@ -1955,7 +2088,7 @@ pub fn evaluate_sdf_instance_foreground(
         let half_w = (inst.rect[2] * 0.5).max(6.0);
         let above_y = (inst.rect[1] - py).max(0.0);
 
-        if (has_smoke_border || material_id == ShaderMaterialId::GentleSmoke as u32) && dist < 90.0 {
+        if (has_smoke_border || material_id == ShaderMaterialId::GentleSmoke as u32) && dist < 122.0 {
             let lut = FireSimulationLut::global();
             let icon_phase = inst.rect[0] * 0.037 + inst.rect[1] * 0.053;
             let curl_px = lut.fast_sin(t_sec * 1.05 - above_y * 0.055 + icon_phase) * (above_y * 0.22).min(11.0);
@@ -1968,7 +2101,7 @@ pub fn evaluate_sdf_instance_foreground(
                 } else {
                     1.0
                 };
-            let reach = (8.0 + 80.0 * upward_bias) * smoke_init * (0.72 + 0.28 * glow_gain);
+            let reach = (8.0 + 80.0 * upward_bias) * reach_mul * smoke_init * (0.72 + 0.28 * glow_gain);
             if dist < reach && smoke_init > 0.01 {
                 let drift = lut.fast_sin(t_sec * 0.95 - raw_uv_y * 2.6 + icon_phase)
                     * (0.20 + 0.30 * upward_bias);
@@ -1983,59 +2116,304 @@ pub fn evaluate_sdf_instance_foreground(
                 let mist_a = (wisp * falloff * (0.36 + 0.64 * upward_bias) * 0.92 * smoke_init * glow_gain)
                     .clamp(0.0, 0.92);
                 if mist_a > 0.008 {
-                    let mist_c = Color::rgba(0.56, 0.63, 0.74, 1.0).lerp(
+                    let base_mist = Color::rgba(0.56, 0.63, 0.74, 1.0).lerp(
                         Color::rgba(0.91, 0.96, 1.00, 1.0),
                         (plume_n * 0.85 + 0.15).clamp(0.0, 1.0),
+                    );
+                    let mist_c = Color::rgba(
+                        (base_mist.r * other_bright_mul).clamp(0.0, 1.0),
+                        (base_mist.g * other_bright_mul).clamp(0.0, 1.0),
+                        (base_mist.b * other_bright_mul).clamp(0.0, 1.0),
+                        1.0,
                     );
                     let combined = sh_alpha * (1.0 - mist_a) + mist_a;
                     sh_col = sh_col.lerp(mist_c, (mist_a / combined.max(1e-4)).clamp(0.0, 1.0));
                     sh_alpha = combined.clamp(0.0, 1.0);
                 }
             }
-        } else if has_fire_border && dist < 68.0 {
+        } else if has_fire_border && dist < 124.0 {
             let lut = FireSimulationLut::global();
-            let icon_phase = inst.rect[0] * 0.043 + inst.rect[1] * 0.061;
-            let wind = ((px - pointer.x) * 0.0045).clamp(-0.35, 0.35);
-            let lick_px = lut.fast_sin(t_sec * 3.4 - above_y * 0.085 + icon_phase)
-                * (above_y * 0.18).min(8.5)
-                + wind * above_y * 0.32;
-            let eff_half_w = (half_w * (1.0 - (above_y / 145.0).min(0.38))).max(4.0);
-            let dx_flame = (((px + lick_px) - cx).abs() - eff_half_w * 0.90).max(0.0);
-            let col_mask = (1.0 - dx_flame / 13.0).clamp(0.0, 1.0);
-            let top_boost = smoothstep_f32(0.82, -0.04, raw_uv_y) * col_mask;
-            let base_up = if material_id == ShaderMaterialId::ProceduralFire as u32 {
-                7.5 + 57.5 * top_boost
+            let icon_phase = inst.rect[0] * 0.031 + inst.rect[1] * 0.047;
+            let wind = ((px - pointer.x) * 0.0012).clamp(-0.14, 0.14);
+            let sway_scale = if is_theme_control_fire { 0.28 } else { 0.85 };
+            let spine_roll = lut.fast_sin(above_y * 0.078 - t_sec * 2.85 + icon_phase * 1.3)
+                * (above_y * 0.15).min(5.2)
+                * sway_scale;
+            let sway_px = (lut.fast_sin(t_sec * 1.05 - above_y * 0.038 + icon_phase)
+                * (above_y * 0.14).min(8.0)
+                + wind * above_y * 0.20)
+                * sway_scale
+                + spine_roll;
+
+            let aspect = inst.rect[2] / inst.rect[3].max(1.0);
+            let wide_shape = smoothstep_f32(1.45, 2.80, aspect);
+            let target_flame_h = if is_theme_control_fire {
+                (10.5 * ctrl_reach_mul).max(1.5)
             } else {
-                6.5 + 57.5 * top_boost
+                (70.0 * reach_mul).max(3.5)
             };
-            let upward_reach = base_up * (0.70 + 0.30 * glow_gain);
-            if dist < upward_reach {
-                let nx = (px - inst.rect[0] + lick_px * 0.40) * 0.046 + wind * top_boost;
-                let ny = (py - inst.rect[1]) * 0.032 + t_sec * 1.92;
+            let h_frac = (above_y / target_flame_h).clamp(0.0, 1.30);
 
-                let flame_noise = lut.sample_warped_fire(nx, ny);
-                let corona_falloff = (1.0 - (dist / upward_reach.max(1e-3))).clamp(0.0, 1.0).powf(1.15);
-                let temp = (corona_falloff * (0.36 + flame_noise * 0.95)).clamp(0.0, 1.0);
+            let h_clamped = h_frac.clamp(0.0, 1.0);
+            let belly = 1.0 + 0.18 * lut.fast_sin(h_clamped * 3.14159) * (1.0 - 0.55 * h_clamped);
+            let candle_taper = belly
+                * (1.0 - h_frac.clamp(0.0, 1.25).powf(1.15) * (0.56 + (0.86 - 0.56) * dist_t))
+                    .clamp(0.08, 1.0)
+                    .powf(0.84);
+            let icon_base_span = half_w * (0.76 + (0.54 - 0.76) * dist_t);
+            let x_rel_center = ((px + sway_px) - cx).abs();
+            let icon_local_span =
+                (icon_base_span * candle_taper).max(2.0) + 4.0 * candle_taper + 1.4;
+            let arch_u = (x_rel_center / icon_local_span).clamp(0.0, 1.0);
+            let icon_col_mask =
+                (arch_u * std::f32::consts::FRAC_PI_2).cos().max(0.0).powf(1.25 + (1.85 - 1.25) * dist_t);
 
-                if temp > 0.07 {
-                    let flame_c = lut.lookup_blackbody(temp * 0.94);
-                    let corona_alpha = (temp * corona_falloff * 0.94 * glow_gain).clamp(0.0, 0.95);
-                    let combined_alpha = sh_alpha * (1.0 - corona_alpha) + corona_alpha;
+            let bar_inset_span = (half_w - (inst.rect[3] * 0.36).min(14.0)).max(4.0)
+                * (1.0 + (0.82 - 1.0) * (h_frac * 0.6));
+            let dx_bar = (x_rel_center - bar_inset_span).max(0.0);
+            let bar_end_mask =
+                (1.0 - dx_bar / if is_theme_control_fire { 5.0 } else { 9.0 }).clamp(0.0, 1.0);
+            let bar_clusters = 0.62
+                + 0.38
+                    * lut.fast_cos(
+                        (px + sway_px * 0.5 - cx) * 0.14
+                            + lut.fast_sin(t_sec * 0.85 + icon_phase) * 0.7,
+                    );
+            let bar_col_mask =
+                bar_end_mask * (1.0 + (bar_clusters - 1.0) * (h_frac * 1.2).clamp(0.0, 1.0));
+            let col_mask = icon_col_mask + (bar_col_mask - icon_col_mask) * wide_shape;
+
+            let smoke_sway = sway_px * 1.15
+                + lut.fast_sin(t_sec * 0.58 - above_y * 0.026 + icon_phase * 1.7)
+                    * (above_y * 0.12).min(7.5)
+                    * sway_scale;
+            let icon_smoke_span =
+                (icon_base_span * (0.85 + (0.45 - 0.85) * (h_frac * 0.75).clamp(0.0, 1.0)))
+                    .max(4.5);
+            let smoke_span =
+                icon_smoke_span + (bar_inset_span * 0.92 - icon_smoke_span) * wide_shape;
+            let dx_smoke = (((px + smoke_sway) - cx).abs() - smoke_span).max(0.0);
+            let smoke_col = (1.0 - dx_smoke / if is_theme_control_fire { 6.0 } else { 12.0 })
+                .clamp(0.0, 1.0);
+            let smoke_top = (1.0 - smoothstep_f32(-0.04, 0.22, raw_uv_y)) * smoke_col;
+
+            let top_face = 1.0 - smoothstep_f32(-0.02, 0.22, raw_uv_y);
+            let upper_side_lick = (1.0 - smoothstep_f32(0.16, 0.68, raw_uv_y)) * (1.0 - top_face);
+            let top_boost = top_face * col_mask;
+            let base_up = if is_theme_control_fire {
+                (0.55 + 0.85 * upper_side_lick + 9.8 * top_boost) * ctrl_reach_mul
+            } else if material_id == ShaderMaterialId::ProceduralFire as u32 {
+                (2.2 + 2.2 * upper_side_lick + 70.0 * top_boost) * reach_mul
+            } else {
+                (1.8 + 2.0 * upper_side_lick + 68.5 * top_boost) * reach_mul
+            };
+            let flame_reach = base_up * (0.92 + 0.08 * fire_int_t);
+            let raw_smoke_reach = if is_theme_control_fire {
+                (1.2 + 14.5 * smoke_top) * ctrl_reach_mul
+            } else {
+                (4.0 + 94.0 * smoke_top) * reach_mul
+            };
+            let smoke_reach = (raw_smoke_reach * (0.90 + 0.10 * fire_int_t)).min(
+                if is_theme_control_fire { 26.0 } else { 112.0 },
+            );
+
+            let fnx = (px - inst.rect[0] + sway_px * 0.35) * 0.020
+                + wind * 0.26 * top_boost
+                + icon_phase * 0.15;
+            let fny = (py - inst.rect[1]) * 0.011 + t_sec * 0.46;
+            let broad_turb = lut.sample_turbulence(fnx, fny);
+            let gentle_warp = lut.sample_warped_fire(fnx * 0.68, fny * 0.68);
+            let glow_shape = smoothstep_f32(0.18, 0.84, broad_turb * 0.54 + gentle_warp * 0.46);
+            let glow_reach = flame_reach * (0.72 + 0.24 * glow_shape);
+
+            if dist < smoke_reach {
+                let snx = (px - inst.rect[0] + smoke_sway * 0.38) * 0.017 + icon_phase * 0.23;
+                let sny = (py - inst.rect[1]) * 0.010 + t_sec * 0.32;
+                let smoke_n = smoothstep_f32(
+                    0.16,
+                    0.76,
+                    lut.sample_turbulence(snx, sny) * 0.64
+                        + lut.sample_warped_fire(snx * 0.62 + 1.7, sny * 0.62) * 0.36,
+                );
+                let max_s_cap = if is_theme_control_fire { 26.5 } else { 116.0 };
+                let local_smoke_reach = (smoke_reach * (0.82 + 0.22 * smoke_n)).min(max_s_cap);
+                if dist < local_smoke_reach {
+                    let smoke_emerge = smoothstep_f32(0.16, 0.58, dist / flame_reach.max(1.0))
+                        * (0.15 + 0.85 * smoke_top);
+                    let s_falloff = (1.0 - dist / local_smoke_reach.max(1e-3))
+                        .clamp(0.0, 1.0)
+                        .powf(1.35);
+                    let top_guard = if is_theme_control_fire {
+                        1.0 - smoothstep_f32(18.0, 26.5, dist)
+                    } else {
+                        1.0 - smoothstep_f32(82.0, 116.0, dist)
+                    };
+                    let smoke_scale = if is_theme_control_fire { 0.50 } else { 0.88 };
+                    let smoke_a = ((0.26 + 0.74 * smoke_n)
+                        * s_falloff
+                        * top_guard
+                        * smoke_emerge
+                        * smoke_scale
+                        * fire_alpha_scale)
+                        .clamp(0.0, 0.78);
+                    if smoke_a > 0.005 {
+                        let ember_lit = (1.0
+                            - (dist - glow_reach * 0.52).max(0.0)
+                                / (flame_reach * 0.65).max(6.0))
+                        .clamp(0.0, 1.0);
+                        let ash_c = Color::rgba(0.24, 0.22, 0.26, 1.0)
+                            .lerp(Color::rgba(0.54, 0.52, 0.57, 1.0), smoke_n);
+                        let ember_tint = eval_complex_fire_palette(
+                            0.64, smoke_n, 0.15, 0.18, bright_gain, glow_gain,
+                        );
+                        let smoke_c = ash_c.lerp(ember_tint, ember_lit * ember_lit * 0.56);
+                        let combined_s = sh_alpha * (1.0 - smoke_a) + smoke_a;
+                        sh_col =
+                            sh_col.lerp(smoke_c, (smoke_a / combined_s.max(1e-4)).clamp(0.0, 1.0));
+                        sh_alpha = combined_s.clamp(0.0, 1.0);
+                    }
+                }
+            }
+
+            if dist < glow_reach {
+                let glow_falloff = (1.0 - (dist / glow_reach.max(1e-3)))
+                    .clamp(0.0, 1.0)
+                    .powf(1.55);
+                let glow_c = eval_complex_fire_palette(
+                    glow_falloff * (0.44 + 0.36 * glow_shape),
+                    broad_turb,
+                    0.22 * (1.0 - glow_falloff),
+                    0.0,
+                    bright_gain,
+                    glow_gain,
+                );
+                let glow_a = (glow_falloff * 0.46 * fire_alpha_scale).clamp(0.0, 0.54);
+                if glow_a > 0.004 {
+                    let combined_g = sh_alpha * (1.0 - glow_a) + glow_a;
+                    sh_col = sh_col.lerp(glow_c, (glow_a / combined_g.max(1e-4)).clamp(0.0, 1.0));
+                    sh_alpha = combined_g.clamp(0.0, 1.0);
+                }
+            }
+
+            let max_tongue_bound = flame_reach * 1.18;
+            if dist < max_tongue_bound && flame_reach > 0.35 {
+                let norm_d = (dist / flame_reach.max(0.6)).clamp(0.0, 1.25);
+                let edge_accel = smoothstep_f32(0.02, 0.55, norm_d);
+                let side_damp = 0.25 + 0.75 * top_face;
+                let whip_amp = (if is_theme_control_fire {
+                    0.9 + (above_y * 0.13).min(2.8)
+                } else {
+                    2.2 + (above_y * 0.17).min(8.5)
+                }) * side_damp;
+                let tip_whip = (lut.fast_sin(
+                    t_sec * 3.80 - (cy - py) * 0.085 + px * 0.052 + icon_phase,
+                ) * 0.62
+                    + lut.fast_sin(
+                        t_sec * 5.70 - (cy - py) * 0.135 - px * 0.037 + icon_phase * 1.9,
+                    ) * 0.38)
+                    * whip_amp
+                    * edge_accel;
+
+                let freq_scale = if is_theme_control_fire { 1.45 } else { 1.0 };
+                let tnx1 = (px - inst.rect[0] + sway_px * 0.32 + tip_whip * 0.52)
+                    * (0.046 * freq_scale)
+                    + wind * 0.22 * top_boost
+                    + icon_phase * 0.31;
+                let tny1 = (py - inst.rect[1]) * (0.021 * freq_scale) + t_sec * 2.10;
+                let n_tongue = lut.sample_warped_fire(tnx1, tny1);
+
+                let tnx2 =
+                    (px - inst.rect[0] - tip_whip * 0.78) * (0.082 * freq_scale) - icon_phase * 0.47;
+                let tny2 = (py - inst.rect[1]) * (0.040 * freq_scale) + t_sec * 3.50;
+                let n_edge = lut.sample_warped_fire(tnx2, tny2);
+
+                let ridge1 = 1.0 - (2.0 * n_tongue - 1.0).abs();
+                let ridge2 = 1.0 - (2.0 * n_edge - 1.0).abs();
+                let ang = (py - cy).atan2(px - cx);
+                let u_perim = (px + sway_px * 0.36 - cx) / (half_w * 0.75).max(8.0);
+                let perim_tongues = 0.50
+                    + 0.25
+                        * lut.fast_cos(
+                            u_perim * 3.2
+                                + lut.fast_sin(t_sec * 2.20 - above_y * 0.05 + icon_phase) * 1.1,
+                        )
+                    + 0.15 * lut.fast_cos(u_perim * 7.4 - ang * 4.0 - t_sec * 3.30 + icon_phase * 2.3)
+                    + 0.10 * lut.fast_sin(ang * 8.0 + t_sec * 4.60 - icon_phase * 1.4);
+
+                let raw_tongue =
+                    n_tongue * 0.36 + ridge1 * 0.30 + n_edge * 0.14 + perim_tongues * 0.28;
+                let sculpted = ((raw_tongue - 0.20) / 0.68).clamp(0.0, 1.0).powf(1.48);
+                let tongue_reach = flame_reach * (0.12 + 1.02 * sculpted);
+
+                let serr_amp =
+                    (if is_theme_control_fire { 0.40 } else { 0.88 }) * (0.30 + 0.70 * top_face);
+                let serration_px = ((n_edge - 0.48) * (2.2 + 6.0 * edge_accel)
+                    + (ridge2 - 0.5) * 2.0 * edge_accel)
+                    * serr_amp;
+                let signed_outer_px = (tongue_reach - dist) + serration_px;
+                if signed_outer_px > 0.0 {
+                    let aa_span = (if is_theme_control_fire { 1.2 } else { 1.7 })
+                        + 0.8 * norm_d.clamp(0.0, 1.0);
+                    let outer_aa = smoothstep_f32(0.0, aa_span, signed_outer_px);
+
+                    let n_swirl =
+                        lut.sample_turbulence(tnx1 * 0.72 + 3.1, tny1 * 0.68 - t_sec * 0.48);
+                    let smoke_veil = smoothstep_f32(
+                        0.46,
+                        0.88,
+                        lut.sample_turbulence(tnx1 * 1.15 - 1.7, tny1 * 0.92 + 0.9),
+                    );
+                    let interior_depth =
+                        smoothstep_f32(0.0, (tongue_reach * 0.56).max(2.5), signed_outer_px);
+                    let body_heat = (0.22
+                        + 0.36 * (1.0 - interior_depth * 0.62)
+                        + 0.32 * ridge1
+                        + 0.14 * (n_swirl - 0.45))
+                        .clamp(0.08, 0.98);
+
+                    let filament_hl =
+                        (ridge1 * (0.50 + 0.50 * ridge2)).clamp(0.0, 1.0).powf(2.15) * 0.96;
+                    let crest_glint = (-(signed_outer_px - 1.0).max(0.0) * 0.38).exp()
+                        * (0.50 * ridge1 + 0.50 * n_edge).clamp(0.0, 1.0).powf(1.60)
+                        * (0.46 + 0.48 * norm_d.clamp(0.0, 1.0));
+                    let highlight = (filament_hl + crest_glint * 0.78).clamp(0.0, 1.0);
+
+                    let flame_c = eval_complex_fire_palette(
+                        body_heat, n_swirl, smoke_veil, highlight, bright_gain, glow_gain,
+                    );
+
+                    let fold_density =
+                        (0.60 + 0.40 * (0.54 * ridge1 + 0.46 * n_tongue) - 0.18 * smoke_veil)
+                            .clamp(0.24, 1.0);
+                    let shaped_density = fold_density.powf(0.86 + (0.56 - 0.86) * fire_int_t);
+                    let tongue_alpha = (outer_aa
+                        * shaped_density
+                        * (0.98 - 0.14 * norm_d.min(1.0))
+                        * 0.98
+                        * fire_alpha_scale)
+                        .clamp(0.0, 0.96);
+                    let combined_alpha = sh_alpha * (1.0 - tongue_alpha) + tongue_alpha;
                     if combined_alpha > 1e-4 {
                         sh_col =
-                            sh_col.lerp(flame_c, (corona_alpha / combined_alpha).clamp(0.0, 1.0));
+                            sh_col.lerp(flame_c, (tongue_alpha / combined_alpha).clamp(0.0, 1.0));
                         sh_alpha = combined_alpha.clamp(0.0, 1.0);
                     }
                 }
             }
         } else if (has_prismatic_border || material_id == ShaderMaterialId::ColorCyclingGlowbar as u32)
-            && dist < 17.0
+            && dist < 32.0
         {
-            let reach = (if has_prismatic_border { 15.5 } else { 11.5 }) * (0.72 + 0.28 * glow_gain);
+            let reach = (if has_prismatic_border { 15.5 } else { 11.5 }) * reach_mul * (0.72 + 0.28 * glow_gain);
             if dist < reach {
                 let hue = (t_sec * 0.085 + uv_x * 0.38 + (inst.rect[0] + inst.rect[1]) * 0.0012)
                     .rem_euclid(1.0);
-                let glow_c = color_cycling_spectrum(hue);
+                let raw_glow = color_cycling_spectrum(hue);
+                let glow_c = Color::rgba(
+                    (raw_glow.r * other_bright_mul).clamp(0.0, 1.0),
+                    (raw_glow.g * other_bright_mul).clamp(0.0, 1.0),
+                    (raw_glow.b * other_bright_mul).clamp(0.0, 1.0),
+                    1.0,
+                );
                 let falloff = (1.0 - dist / reach.max(1e-3)).clamp(0.0, 1.0);
                 let bloom_a = (falloff * falloff * 0.74 * glow_gain).clamp(0.0, 1.0);
                 let combined = sh_alpha * (1.0 - bloom_a) + bloom_a;
@@ -2044,33 +2422,66 @@ pub fn evaluate_sdf_instance_foreground(
                     sh_alpha = combined.clamp(0.0, 1.0);
                 }
             }
-        } else if has_candle_border && dist < 24.0 {
+        } else if has_candle_border && dist < 40.0 {
             let lut = FireSimulationLut::global();
             let phase = inst.rect[0] * 0.041 + inst.rect[1] * 0.029;
             let flicker = 0.80
                 + 0.13 * lut.fast_sin(t_sec * 6.8 + phase)
                 + 0.07 * lut.fast_cos(t_sec * 13.9 + phase * 1.7);
             let top_bias = smoothstep_f32(1.05, -0.25, raw_uv_y);
-            let reach = (9.5 + 11.5 * top_bias) * flicker * (0.72 + 0.28 * glow_gain);
+            let reach = (9.5 + 11.5 * top_bias) * reach_mul * flicker * (0.72 + 0.28 * glow_gain);
             if dist < reach {
                 let falloff = (1.0 - dist / reach.max(1.0)).clamp(0.0, 1.0);
-                let candle_c = Color::rgba(0.95, 0.45, 0.08, 1.0)
+                let raw_candle = Color::rgba(0.95, 0.45, 0.08, 1.0)
                     .lerp(Color::rgba(1.00, 0.86, 0.46, 1.0), falloff);
+                let candle_c = Color::rgba(
+                    (raw_candle.r * other_bright_mul).clamp(0.0, 1.0),
+                    (raw_candle.g * other_bright_mul).clamp(0.0, 1.0),
+                    (raw_candle.b * other_bright_mul).clamp(0.0, 1.0),
+                    1.0,
+                );
                 let ca = (falloff * falloff * 0.74 * flicker * glow_gain).clamp(0.0, 1.0);
                 let combined = sh_alpha * (1.0 - ca) + ca;
                 sh_col = sh_col.lerp(candle_c, (ca / combined.max(1e-4)).clamp(0.0, 1.0));
                 sh_alpha = combined.clamp(0.0, 1.0);
             }
-        } else if has_frost_border && dist < 19.0 {
-            let reach = 17.5 * (0.72 + 0.28 * glow_gain);
+        } else if has_frost_border && dist < 48.0 {
+            let lut = FireSimulationLut::global();
+            let frost_int = glow_gain * 2.25;
+            let hi_int = ((frost_int - 1.0) / 1.25).clamp(0.0, 1.0);
+            let hi_dist = ((dist_gain - 0.50) * 2.0).clamp(0.0, 1.0);
+            let base_reach = if dist_gain <= 0.50 {
+                6.0 + (18.0 - 6.0) * (dist_gain * 2.0).clamp(0.0, 1.0)
+            } else {
+                18.0 + (40.5 - 18.0) * hi_dist
+            };
+            let fbm_ice = lut.sample_turbulence(px * 0.045 + t_sec * 0.06, py * 0.045 - t_sec * 0.05);
+            let fbm_rime = lut.sample_turbulence(px * 0.105 - t_sec * 0.04, py * 0.105 + t_sec * 0.035);
+            let plume_mod = (0.82 + 0.30 * fbm_ice + 0.12 * (fbm_rime - 0.5)).clamp(0.78, 1.15);
+            let reach = (base_reach * (1.0 + (plume_mod - 1.0) * hi_dist)).min(47.0);
             if dist < reach {
-                let lut = FireSimulationLut::global();
-                let shimmer = 0.75 + 0.25 * lut.fast_sin(t_sec * 2.1 + px * 0.11 + py * 0.09);
-                let fbm_ice = lut.sample_turbulence(px * 0.05 + t_sec * 0.08, py * 0.05 - t_sec * 0.06);
+                let shimmer = 0.78 + 0.22 * lut.fast_sin(t_sec * 1.85 + px * 0.10 + py * 0.085);
                 let falloff = (1.0 - dist / reach.max(1e-3)).clamp(0.0, 1.0);
-                let ice_a = (falloff * falloff * (0.38 + 0.45 * fbm_ice) * shimmer * glow_gain).clamp(0.0, 0.84);
-                if ice_a > 0.008 {
-                    let ice_c = Color::rgba(0.76, 0.94, 1.00, 1.0);
+                let tip_taper = smoothstep_f32(0.0, 0.12, falloff);
+                let shaped_falloff = falloff.powf(1.68 + (0.98 - 1.68) * hi_int) * tip_taper;
+                let crystal_facets = smoothstep_f32(0.45, 0.82, fbm_rime) * hi_int * 0.38;
+                let max_ice_a = 0.84 + (0.97 - 0.84) * hi_int;
+                let ice_a = (shaped_falloff
+                    * ((0.42 + 0.48 * fbm_ice) * shimmer * frost_int + crystal_facets))
+                    .clamp(0.0, max_ice_a);
+                if ice_a > 0.006 {
+                    let classic_ice = Color::rgba(0.76, 0.94, 1.00, 1.0);
+                    let glacial_ice = Color::rgba(0.36, 0.78, 0.99, 1.0).lerp(
+                        Color::rgba(0.97, 0.99, 1.00, 1.0),
+                        (falloff * 0.56 + fbm_rime * 0.54).clamp(0.0, 1.0),
+                    );
+                    let raw_ice = classic_ice.lerp(glacial_ice, hi_int * 0.88);
+                    let ice_c = Color::rgba(
+                        (raw_ice.r * other_bright_mul).clamp(0.0, 1.0),
+                        (raw_ice.g * other_bright_mul).clamp(0.0, 1.0),
+                        (raw_ice.b * other_bright_mul).clamp(0.0, 1.0),
+                        1.0,
+                    );
                     let combined = sh_alpha * (1.0 - ice_a) + ice_a;
                     sh_col = sh_col.lerp(ice_c, (ice_a / combined.max(1e-4)).clamp(0.0, 1.0));
                     sh_alpha = combined.clamp(0.0, 1.0);
@@ -2112,39 +2523,44 @@ pub fn evaluate_sdf_instance_foreground(
         }
         x if x == ShaderMaterialId::ProceduralFire as u32 => {
             let lut = FireSimulationLut::global();
-            let wind = ((px - pointer.x) * 0.004).clamp(-0.3, 0.3);
-            let nx = (px - inst.rect[0]) * 0.038 + wind * (1.0 - uv_y);
-            let ny = (py - inst.rect[1]) * 0.048 + t_sec * 1.55;
+            let wind = ((px - pointer.x) * 0.0012).clamp(-0.14, 0.14);
+            let nx = (px - inst.rect[0]) * 0.014 + wind * (1.0 - uv_y);
+            let ny = (py - inst.rect[1]) * 0.016 + t_sec * 0.42;
+            let turb = lut.sample_turbulence(nx, ny);
+            let warp = lut.sample_warped_fire(nx * 0.68, ny * 0.68);
+            let fbm = smoothstep_f32(0.16, 0.86, turb * 0.58 + warp * 0.42);
+            let ridge = 1.0 - (2.0 * warp - 1.0).abs();
 
-            let fbm = lut.sample_warped_fire(nx, ny);
-
-            // Continuous full-height flame profile (no mid-element cutoff from per-pixel fill brightness!)
-            let rim_t = (1.0 - (-dist * (1.0 / 16.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let rim_t = (1.0 - (-dist * (1.0 / 22.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let rim_factor = rim_t * rim_t;
-            let hearth_factor = 0.46 + 0.54 * uv_y;
-            let raw_heat = (hearth_factor * (0.38 + fbm * 0.92) + rim_factor * 0.38).clamp(0.0, 1.0);
-            let temp = raw_heat;
-            let fire_col = lut.lookup_blackbody(temp);
+            let hearth_factor = 0.28 + 0.72 * uv_y;
+            let body_heat =
+                (hearth_factor * (0.30 + fbm * 0.62) + rim_factor * 0.26).clamp(0.0, 0.94);
+            let smoke_n = lut.sample_turbulence(nx * 0.85 + 2.1, ny * 0.75 - t_sec * 0.10);
+            let hl = (ridge * fbm).clamp(0.0, 1.0).powf(2.3) * hearth_factor;
+            let fire_col = eval_complex_fire_palette(
+                body_heat,
+                turb,
+                smoke_n * (1.0 - uv_y) * 0.6,
+                hl,
+                bright_gain,
+                glow_gain,
+            );
 
-            // Rising micro-ember sparks
-            let spark_cell_x = ((px + wind * 18.0) * 0.18).floor() as i32;
-            let spark_y_coord = py * 0.18 + t_sec * 4.5;
-            let spark_cell_y = spark_y_coord.floor() as i32;
-            let spark_seed = hash21(spark_cell_x, spark_cell_y);
-            let spark_intensity = if spark_seed > 0.965 {
-                let fy = spark_y_coord - (spark_cell_y as f32);
-                ((1.0 - (fy - 0.5).abs() * 2.0) * (1.0 - uv_y * 0.3)).clamp(0.0, 1.0)
+            let upper_smoke = smoothstep_f32(0.72, 0.06, uv_y) * (0.45 + 0.55 * smoke_n);
+            let smoke_base = Color::rgba(0.11, 0.08, 0.10, 1.0)
+                .lerp(Color::rgba(0.27, 0.24, 0.28, 1.0), smoke_n);
+            let ember_blend = (body_heat * (1.0 - upper_smoke * 0.48) * 0.92).clamp(0.14, 0.92);
+            let mut fire_fill = smoke_base.lerp(fire_col, ember_blend);
+            if border_effect == BorderShaderEffect::FireBorder {
+                let edge_mix = (0.20 + 0.56 * rim_factor).clamp(0.0, 0.82);
+                let mut card_glass = fill.lerp(fire_fill, edge_mix * fire_alpha_scale);
+                card_glass.a = fill.a.max(rim_factor * 0.68 * fire_alpha_scale).clamp(0.06, 0.88);
+                fill = card_glass;
             } else {
-                0.0
-            };
-
-            let charcoal_base = Color::rgba(0.11, 0.04, 0.05, fill.a.clamp(0.58, 0.86));
-            let ember_blend = (temp * 0.90).clamp(0.18, 0.94);
-            let mut fire_fill = charcoal_base
-                .lerp(fire_col, ember_blend)
-                .lerp(Color::rgba(1.0, 0.95, 0.78, 1.0), spark_intensity * 0.85);
-            fire_fill.a = fill.a.clamp(0.62, 0.85);
-            fill = fire_fill;
+                fire_fill.a = fill.a.clamp(0.62, 0.85);
+                fill = fire_fill;
+            }
         }
         x if x == ShaderMaterialId::WaterRipple as u32 => {
             let dx = px - pointer.x;
@@ -3162,20 +3578,28 @@ pub fn evaluate_sdf_instance_foreground(
         x if x == ShaderMaterialId::GlobalMonarchButterflies as u32 => {
             // CPU fallback has no access to sibling instances, so icon-seeking butterflies
             // pause on the glass instead (see `monarch::select_perches` for the GPU logic).
+            // When emitted via `ApplierSceneGraph` / `StandardBenchmarkApp`, `shadow_color[2..4]`
+            // carry `(local_time_sec, flock_seed)` so per-screen paused clocks & flock seeds match Vulkan.
             let params = monarch::MonarchParams {
                 intensity: start_c.a,
                 density: if end_c.a > 1.5 { end_c.r.clamp(0.0, 1.0) } else { 0.65 },
                 variation: if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.50 },
                 size_scale: if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.40, 2.00) } else { 1.0 },
             };
-            let c = monarch::evaluate_global_monarchs(
+            let (eff_t, flock_seed) = if (inst.shadow_color[1] - monarch::POSE_MAGIC).abs() < 0.01 {
+                (inst.shadow_color[2], inst.shadow_color[3].round().max(0.0) as u32)
+            } else {
+                (t_sec, 0)
+            };
+            let c = monarch::evaluate_global_monarchs_seeded(
                 px - inst.rect[0],
                 py - inst.rect[1],
                 inst.rect[2],
                 inst.rect[3],
-                t_sec,
+                eff_t,
                 params,
                 &[None; monarch::MAX_SLOTS],
+                flock_seed,
             );
             fill = Color::rgba(c[0], c[1], c[2], c[3]);
         }
@@ -3183,7 +3607,18 @@ pub fn evaluate_sdf_instance_foreground(
     }
 
     // Interior rim & border stroke for GentleSmokeBorder, FireBorder, Prismatic, Candlelight, Frost, or PulsingFieryBorder
-    let rim_pad = 1.6 + 2.4 * glow_gain;
+    let frost_rim_pad = if dist_gain <= 0.50 {
+        1.6 + (4.0 - 1.6) * (dist_gain * 2.0).clamp(0.0, 1.0)
+    } else {
+        4.0 + (10.0 - 4.0) * ((dist_gain - 0.50) * 2.0).clamp(0.0, 1.0)
+    };
+    let rim_pad = if has_frost_border {
+        frost_rim_pad
+    } else if is_theme_control_fire {
+        (0.75 + 1.10 * glow_gain) * ctrl_reach_mul
+    } else {
+        (1.6 + 2.4 * glow_gain) * reach_mul
+    };
     if border_w > 0.0 && dist > -border_w - rim_pad {
         if has_smoke_border {
             let lut = FireSimulationLut::global();
@@ -3200,16 +3635,30 @@ pub fn evaluate_sdf_instance_foreground(
             fill.a = prev_a.max(rim_t * 0.82 * glow_gain);
         } else if has_fire_border && material_id != ShaderMaterialId::ProceduralFire as u32 {
             let lut = FireSimulationLut::global();
-            let wind = ((px - pointer.x) * 0.004).clamp(-0.3, 0.3);
-            let nx = (px - inst.rect[0]) * 0.045 + wind * (1.0 - uv_y);
-            let ny = (py - inst.rect[1]) * 0.06 + t_sec * 1.65;
-            let fbm = lut.sample_warped_fire(nx, ny);
+            let wind = ((px - pointer.x) * 0.0012).clamp(-0.12, 0.12);
+            let nx = (px - inst.rect[0]) * 0.018 + wind * (1.0 - uv_y);
+            let ny = (py - inst.rect[1]) * 0.021 + t_sec * 0.52;
+            let turb = lut.sample_turbulence(nx, ny);
+            let warp = lut.sample_warped_fire(nx * 0.72, ny * 0.72);
+            let ridge = 1.0 - (2.0 * warp - 1.0).abs();
             let rim_t = (1.0 - ((-dist) / (border_w + rim_pad)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let temp = (rim_t * (0.48 + fbm * 0.85)).clamp(0.0, 1.0);
-            let fire_col = lut.lookup_blackbody(temp);
+            let top_rim_bias = 1.0 - smoothstep_f32(0.0, 0.55, uv_y);
+            let heat = (rim_t * (0.26 + 0.24 * top_rim_bias + 0.42 * turb)).clamp(0.0, 0.95);
+            let hl = (rim_t * ridge).clamp(0.0, 1.0).powf(2.3) * (0.28 + 0.52 * top_rim_bias);
+            let fire_col = eval_complex_fire_palette(
+                heat,
+                turb,
+                0.18 * (1.0 - rim_t),
+                hl,
+                bright_gain,
+                glow_gain,
+            );
             let prev_a = fill.a;
-            fill = fill.lerp(fire_col, (rim_t * 0.72 * glow_gain).clamp(0.0, 0.90));
-            fill.a = prev_a.max(rim_t * 0.88 * glow_gain);
+            let rim_gain = fire_alpha_scale;
+            let mix_k = if is_theme_control_fire { 0.52 } else { 0.68 };
+            let a_k = if is_theme_control_fire { 0.72 } else { 0.86 };
+            fill = fill.lerp(fire_col, (rim_t * mix_k * rim_gain).clamp(0.0, 0.88));
+            fill.a = prev_a.max(rim_t * a_k * rim_gain);
         } else if has_prismatic_border {
             let rim_t = (1.0 - ((-dist) / (border_w + rim_pad)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let hue = (t_sec * 0.085 + uv_x * 0.38 + (inst.rect[0] + inst.rect[1]) * 0.0012).rem_euclid(1.0);
@@ -3226,12 +3675,24 @@ pub fn evaluate_sdf_instance_foreground(
             fill = fill.lerp(Color::rgba(1.00, 0.78, 0.34, 1.0), (rim_t * rim_t * 0.56 * flicker * glow_gain).clamp(0.0, 0.85));
             fill.a = prev_a.max(rim_t * 0.82 * glow_gain);
         } else if has_frost_border {
+            let lut = FireSimulationLut::global();
+            let frost_int = glow_gain * 2.0;
+            let hi_int = (frost_int - 1.0).clamp(0.0, 1.0);
             let rim_t = (1.0 - ((-dist) / (border_w + rim_pad)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let rime_n = lut.sample_turbulence(px * 0.095 + 1.3, py * 0.095 + 0.7);
+            let rim_curve = rim_t.powf(2.0 + (1.18 - 2.0) * hi_int);
+            let rime_tex = 1.0 + ((0.70 + 0.55 * rime_n) - 1.0) * hi_int;
+            let classic_rim = Color::rgba(0.84, 0.96, 1.00, 1.0);
+            let glacial_rim = Color::rgba(0.50, 0.85, 1.00, 1.0)
+                .lerp(Color::rgba(0.97, 0.99, 1.00, 1.0), rime_n);
+            let ice_c = classic_rim.lerp(glacial_rim, hi_int * 0.82);
             let prev_a = fill.a;
-            fill = fill.lerp(Color::rgba(0.84, 0.96, 1.00, 1.0), (rim_t * rim_t * 0.55 * glow_gain).clamp(0.0, 0.85));
-            fill.a = prev_a.max(rim_t * 0.82 * glow_gain);
-        } else if has_pulsing_fiery_border && dist > -border_w - 3.0 {
-            let rim_t = (1.0 - ((-dist) / (border_w + 3.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let max_mix = 0.85 + (0.94 - 0.85) * hi_int;
+            fill = fill.lerp(ice_c, (rim_curve * 0.55 * frost_int * rime_tex).clamp(0.0, max_mix));
+            fill.a = prev_a.max((rim_t * 0.82 * frost_int).clamp(0.0, 0.98));
+        } else if has_pulsing_fiery_border && dist > -border_w - 3.0 * ctrl_reach_mul {
+            let rim_t = (1.0 - ((-dist) / (border_w + 3.0 * ctrl_reach_mul)).clamp(0.0, 1.0))
+                .clamp(0.0, 1.0);
             let fiery_col = evaluate_pulsing_rotating_fiery_border(uv_x, uv_y, t_sec);
             let prev_a = fill.a;
             fill = fill.lerp(fiery_col, (rim_t * rim_t * 0.52 * glow_gain).clamp(0.0, 0.82));
@@ -3257,9 +3718,20 @@ pub fn evaluate_sdf_instance_foreground(
             bc.a *= stroke_scale;
         } else if has_fire_border {
             let lut = FireSimulationLut::global();
-            let rim_noise = lut.sample_warped_fire(px * 0.05, py * 0.05 + t_sec * 1.8);
-            bc = lut.lookup_blackbody((0.55 + rim_noise * 0.45).clamp(0.0, 1.0));
-            bc.a *= stroke_scale;
+            let rim_noise = lut.sample_turbulence(px * 0.022, py * 0.022 + t_sec * 0.55);
+            let rim_warp = lut.sample_warped_fire(px * 0.030, py * 0.030 + t_sec * 0.85);
+            let top_rim_bias = 1.0 - smoothstep_f32(0.0, 0.55, uv_y);
+            let rim_hl = (1.0 - (2.0 * rim_warp - 1.0).abs()).clamp(0.0, 1.0).powf(2.4)
+                * (0.26 + 0.56 * top_rim_bias);
+            bc = eval_complex_fire_palette(
+                0.32 + 0.28 * top_rim_bias + 0.32 * rim_noise,
+                rim_noise,
+                0.14 * (1.0 - top_rim_bias),
+                rim_hl,
+                bright_gain,
+                glow_gain,
+            );
+            bc.a *= fire_alpha_scale * (0.62 + 0.38 * top_rim_bias);
         } else if has_prismatic_border {
             let hue = (t_sec * 0.085 + uv_x * 0.38 + (inst.rect[0] + inst.rect[1]) * 0.0012).rem_euclid(1.0);
             let mut c = color_cycling_spectrum(hue);
@@ -3272,8 +3744,9 @@ pub fn evaluate_sdf_instance_foreground(
             bc = Color::rgba(1.00, (0.72 + 0.18 * flicker).clamp(0.0, 1.0), 0.34, 0.92 * stroke_scale);
         } else if has_frost_border {
             let lut = FireSimulationLut::global();
-            let sparkle = 0.80 + 0.20 * lut.fast_sin(t_sec * 2.6 + px * 0.15 + py * 0.12);
-            bc = Color::rgba(0.82 * sparkle + 0.18, 0.96, 1.00, 0.92 * stroke_scale);
+            let frost_stroke = (0.24 + 0.76 * (glow_gain * 2.0)).clamp(0.16, 1.0);
+            let sparkle = 0.80 + 0.20 * lut.fast_sin(t_sec * 2.1 + px * 0.12 + py * 0.10);
+            bc = Color::rgba(0.80 * sparkle + 0.20, 0.96, 1.00, 0.95 * frost_stroke);
         } else if has_pulsing_fiery_border {
             let mut fiery = evaluate_pulsing_rotating_fiery_border(uv_x, uv_y, t_sec);
             fiery.a = inst.border_color[3].clamp(0.35, 0.96) * stroke_scale;
@@ -3285,7 +3758,22 @@ pub fn evaluate_sdf_instance_foreground(
     }
 
     let edge_aa = (0.5 - dist).clamp(0.0, 1.0);
-    (fill, (edge_aa * fill.a).clamp(0.0, 1.0))
+    let ext_seam_a = if has_frost_border {
+        (0.72 * glow_gain * 2.25).clamp(0.0, 0.94)
+    } else if has_fire_border {
+        (0.84 * fire_alpha_scale).clamp(0.0, 0.94)
+    } else if has_smoke_border || material_id == ShaderMaterialId::GentleSmoke as u32 {
+        (0.38 * glow_gain).clamp(0.0, 0.72)
+    } else if has_candle_border
+        || has_prismatic_border
+        || material_id == ShaderMaterialId::ColorCyclingGlowbar as u32
+    {
+        (0.62 * glow_gain).clamp(0.0, 0.84)
+    } else {
+        0.0
+    };
+    let total_alpha = (ext_seam_a + (fill.a - ext_seam_a) * edge_aa).clamp(0.0, 1.0);
+    (fill, total_alpha)
 }
 
 /// Evaluates the full SDF + material shader pipeline for a single pixel `(px, py)`
@@ -3556,7 +4044,7 @@ mod tests {
         let fire_high = make_icon_inst(BorderShaderEffect::FireBorder, 0.92);
         let mut fire_high_up = 0.0_f32;
         let mut fire_low_up = 0.0_f32;
-        for y in [256.0_f32, 262.0, 268.0] {
+        for y in [272.0_f32, 278.0, 284.0] {
             for x in [222.0_f32, 230.0, 238.0] {
                 fire_low_up += evaluate_sdf_instance_foreground(&fire_low, x, y, Point::new(230.0, 330.0), 0.85).1;
                 fire_high_up += evaluate_sdf_instance_foreground(&fire_high, x, y, Point::new(230.0, 330.0), 0.85).1;
@@ -3564,7 +4052,7 @@ mod tests {
         }
         assert!(
             fire_high_up > 0.25,
-            "Tall fire tongues should extend 32..44px above top icon edge, got {}",
+            "Mid-distance vertical fire tongues should extend 16..28px above top icon edge, got {}",
             fire_high_up
         );
         assert!(fire_high_up > fire_low_up * 2.2);
@@ -3959,5 +4447,203 @@ mod tests {
         let (in_lx, _) = project_wheel_2d_point(60.0, 560.0, vp_w, 1042.0, 0.575);
         assert!(out_rx > 20.0 && out_rx < vp_w * 0.5, "Outgoing wheel must remain visible on left half at mid-swipe: {}", out_rx);
         assert!(in_lx > vp_w * 0.5 && in_lx < vp_w - 20.0, "Incoming wheel must enter visibly on right half at mid-swipe: {}", in_lx);
+    }
+
+    #[test]
+    fn test_frost_doubled_range_and_calmer_smokier_extended_fire() {
+        let make_frost_icon = |glow: f32, dist: f32| SdfPrimitiveInstance {
+            rect: [200.0, 300.0, 60.0, 60.0],
+            clip_rect: [200.0, 300.0, 60.0, 60.0],
+            fill_color_start: [1.0, 1.0, 1.0, 1.0],
+            fill_color_end: [14.0, 0.16, glow, dist],
+            border_color: [1.0, 1.0, 1.0, glow],
+            shadow_color: [0.0; 4],
+            params: [
+                1.2,
+                0.0,
+                3.6,
+                pack_material_and_border(ShaderMaterialId::IconAtlas, BorderShaderEffect::FrostCrystalBorder),
+            ],
+            ..Default::default()
+        };
+
+        let frost_min = make_frost_icon(0.15, 0.15);
+        let frost_mid = make_frost_icon(0.50, 0.50);
+        let frost_max = make_frost_icon(1.00, 1.00);
+        let ptr = Point::new(230.0, 330.0);
+
+        // 1. At mid (50% distance, 50% intensity), frost reaches out to ~17.5px (visibly active at 10px, zero beyond 18px)
+        let (_, mid_10px) = evaluate_sdf_instance_foreground(&frost_mid, 230.0, 290.0, ptr, 0.6);
+        let (_, mid_24px) = evaluate_sdf_instance_foreground(&frost_mid, 230.0, 276.0, ptr, 0.6);
+        let (_, max_24px) = evaluate_sdf_instance_foreground(&frost_max, 230.0, 276.0, ptr, 0.6);
+        let (_, max_32px) = evaluate_sdf_instance_foreground(&frost_max, 230.0, 268.0, ptr, 0.6);
+        assert!(mid_10px > 0.08, "Mid frost must be clearly visible at 10px: {}", mid_10px);
+        assert_eq!(mid_24px, 0.0, "Mid frost reach (~17.5px) must end before 24px");
+        assert!(max_24px > 0.15, "Max frost must extend strongly past 24px: {}", max_24px);
+        assert!(max_32px > 0.03, "Max frost must reach past 32px: {}", max_32px);
+
+        let mut e_min = 0.0_f32;
+        let mut e_mid = 0.0_f32;
+        let mut e_max = 0.0_f32;
+        for d in [3.0_f32, 8.0, 14.0, 22.0, 30.0] {
+            e_min += evaluate_sdf_instance_foreground(&frost_min, 230.0, 300.0 - d, ptr, 0.6).1;
+            e_mid += evaluate_sdf_instance_foreground(&frost_mid, 230.0, 300.0 - d, ptr, 0.6).1;
+            e_max += evaluate_sdf_instance_foreground(&frost_max, 230.0, 300.0 - d, ptr, 0.6).1;
+        }
+        assert!(e_mid > e_min * 2.5, "Mid frost must be >2.5x stronger than min ({} vs {})", e_mid, e_min);
+        assert!(e_max > e_mid * 2.2, "Max frost must be >2.2x more pronounced than mid ({} vs {})", e_max, e_mid);
+
+        // 2. At max fire distance (1.00 == previous 40% setting), rising smoke reaches >70px above icon top edge
+        let fire_inst = SdfPrimitiveInstance {
+            rect: [200.0, 300.0, 60.0, 60.0],
+            clip_rect: [200.0, 300.0, 60.0, 60.0],
+            fill_color_start: [1.0, 1.0, 1.0, 1.0],
+            fill_color_end: [14.0, 0.16, 0.85, 1.00],
+            border_color: [1.0, 1.0, 1.0, 0.85],
+            shadow_color: [0.0; 4],
+            params: [
+                1.2,
+                0.0,
+                3.6,
+                pack_material_and_border(ShaderMaterialId::IconAtlas, BorderShaderEffect::FireBorder),
+            ],
+            ..Default::default()
+        };
+        let (smoke_col, smoke_a) = evaluate_sdf_instance_foreground(&fire_inst, 230.0, 236.0, ptr, 0.8);
+        assert!(smoke_a > 0.04, "Max-distance fire smoke plume (former 40% reach) must extend >60px above icon top edge (got alpha={})", smoke_a);
+        assert!(
+            smoke_col.b > 0.18 && (smoke_col.r - smoke_col.b) < 0.45,
+            "Upper fire plume must transition into smoky ash/grey tones rather than pure saturated fire: {:?}",
+            smoke_col
+        );
+    }
+
+    #[test]
+    fn test_deep_red_complex_fire_low_intensity_reddening_and_iguanodon_control_flames() {
+        let ptr = Point::new(230.0, 330.0);
+        let make_fire_icon = |glow: f32, dist: f32, bright: f32| SdfPrimitiveInstance {
+            rect: [200.0, 300.0, 60.0, 60.0],
+            clip_rect: [200.0, 300.0, 60.0, 60.0],
+            fill_color_start: [1.0, 1.0, 1.0, 1.0],
+            fill_color_end: [14.0, 0.16, glow, dist],
+            border_color: [0.25, bright, 0.75, dist],
+            shadow_color: [0.0; 4],
+            params: [
+                1.2,
+                0.0,
+                3.6,
+                pack_material_and_border(ShaderMaterialId::IconAtlas, BorderShaderEffect::FireBorder),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Intensity slider is mostly transparency (RGB barely shifts while alpha scales strongly)
+        let fire_opaque = make_fire_icon(1.00, 0.75, 0.50);
+        let fire_sheer = make_fire_icon(0.10, 0.75, 0.50);
+        let mut opaque_luma_sum = 0.0_f32;
+        let mut opaque_alpha_sum = 0.0_f32;
+        let mut sheer_luma_sum = 0.0_f32;
+        let mut sheer_alpha_sum = 0.0_f32;
+        let mut count = 0.0_f32;
+        for y in [294.0_f32, 290.0, 286.0] {
+            for x in [222.0_f32, 227.0, 230.0, 233.0, 238.0] {
+                let (co, ao) = evaluate_sdf_instance_foreground(&fire_opaque, x, y, ptr, 0.75);
+                let (cs, a_s) = evaluate_sdf_instance_foreground(&fire_sheer, x, y, ptr, 0.75);
+                opaque_alpha_sum += ao;
+                sheer_alpha_sum += a_s;
+                if ao > 0.20 && a_s > 0.01 {
+                    opaque_luma_sum += 0.299 * co.r + 0.587 * co.g + 0.114 * co.b;
+                    sheer_luma_sum += 0.299 * cs.r + 0.587 * cs.g + 0.114 * cs.b;
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 4.0);
+        let avg_opaque_luma = opaque_luma_sum / count;
+        let avg_sheer_luma = sheer_luma_sum / count;
+        assert!(
+            (avg_sheer_luma / avg_opaque_luma) > 0.88,
+            "Intensity slider must primarily control transparency without heavily darkening RGB ({} vs {})",
+            avg_sheer_luma,
+            avg_opaque_luma
+        );
+        assert!(
+            sheer_alpha_sum < opaque_alpha_sum * 0.22,
+            "Lowest intensity (10%) must be much more transparent than 100%: {} vs {}",
+            sheer_alpha_sum,
+            opaque_alpha_sum
+        );
+
+        // 2. Brightness slider sweeps from Embers (0.10) -> Flame Tongue (0.50) -> Bonfire (1.00),
+        //    with Embers retaining dynamic range (dark shadows + glowing highlights) and Bonfire reaching bright yellow/ivory peaks!
+        let c_ember_shadow = eval_complex_fire_palette(0.22, 0.35, 0.55, 0.0, 0.10, 0.90);
+        let c_ember_peak = eval_complex_fire_palette(0.75, 0.65, 0.0, 0.92, 0.10, 0.90);
+        let c_mid_body = eval_complex_fire_palette(0.55, 0.55, 0.10, 0.45, 0.50, 0.90);
+        let c_bonfire_peak = eval_complex_fire_palette(0.85, 0.70, 0.0, 0.95, 1.00, 0.90);
+        let luma = |c: Color| 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+        assert!(
+            luma(c_ember_peak) > luma(c_ember_shadow) * 4.0 && c_ember_peak.g > 0.45,
+            "Darkest ember glow must retain strong dynamic range and golden-orange highlights: shadow={:?} peak={:?}",
+            c_ember_shadow,
+            c_ember_peak
+        );
+        assert!(
+            luma(c_mid_body) > luma(c_ember_shadow) * 3.0 && c_mid_body.r > 0.85 && c_mid_body.g > 0.30,
+            "Midpoint brightness (50%) must match warm orange-gold flame_tongue tones: {:?}",
+            c_mid_body
+        );
+        assert!(
+            luma(c_bonfire_peak) > luma(c_mid_body) * 1.25 && c_bonfire_peak.g > 0.82 && c_bonfire_peak.b > 0.55,
+            "Max brightness (100%) must reach bright yellow/white-hot bonfire peaks: {:?}",
+            c_bonfire_peak
+        );
+
+        // 3. Narrow candle taper at high distance + minimal horizontal side protrusion + barely visible at minimum distance (10%)
+        let fire_tall = make_fire_icon(0.90, 1.00, 0.50);
+        let fire_min_dist = make_fire_icon(0.90, 0.10, 0.50);
+        // Horizontal side 6px outside right edge (x = 266, y = 330 == cy) must have ZERO flame protrusion!
+        let (_, side_6px) = evaluate_sdf_instance_foreground(&fire_tall, 266.0, 330.0, ptr, 0.6);
+        assert_eq!(side_6px, 0.0, "Flames must stay tight on horizontal sides (0 alpha at 6px outside side)");
+        // Upper flame 36px above icon top (y = 264): central candle spine (x ~ 228..232) is active while outer corners (x = 202, 258) have tapered to 0!
+        let (_, center_spire) = evaluate_sdf_instance_foreground(&fire_tall, 230.0, 264.0, ptr, 0.6);
+        let (_, corner_left) = evaluate_sdf_instance_foreground(&fire_tall, 200.0, 264.0, ptr, 0.6);
+        let (_, corner_right) = evaluate_sdf_instance_foreground(&fire_tall, 260.0, 264.0, ptr, 0.6);
+        assert!(center_spire > 0.10, "Central candle spire must rise tall at max distance: {}", center_spire);
+        assert_eq!(corner_left, 0.0, "High-distance flame must taper inward like a candle on the left");
+        assert_eq!(corner_right, 0.0, "High-distance flame must taper inward like a candle on the right");
+
+        // Minimum distance (10%) must be barely visible (0 alpha at 4px above icon, tiny total energy)
+        let (_, min_4px) = evaluate_sdf_instance_foreground(&fire_min_dist, 230.0, 296.0, ptr, 0.6);
+        assert_eq!(min_4px, 0.0, "Minimum distance (10%) flame must be very low (<4px), got {}", min_4px);
+
+        // 4. IguanodonDefault theme control flames: barely visible at 10%, compact across range
+        let make_ctrl_pill = |dist: f32, bright: f32| SdfPrimitiveInstance {
+            rect: [100.0, 200.0, 80.0, 44.0],
+            corner_radii: [16.0, 16.0, -bright, -dist],
+            clip_rect: [100.0, 200.0, 80.0, 44.0],
+            fill_color_start: [0.91, 0.19, 0.18, 0.88],
+            fill_color_end: [0.91, 0.19, 0.18, 0.88],
+            border_color: [0.91, 0.19, 0.18, 0.75],
+            params: [1.2, 0.0, 2.0, pack_material_and_border(ShaderMaterialId::SubtleGlassReflection, BorderShaderEffect::None)],
+            ..Default::default()
+        };
+        let ctrl_min = make_ctrl_pill(0.10, 0.50);
+        let ctrl_mid = make_ctrl_pill(0.50, 0.50);
+        let ctrl_tall = make_ctrl_pill(1.00, 0.50);
+        let (_, ctrl_min_2px) = evaluate_sdf_instance_foreground(&ctrl_min, 140.0, 198.0, ptr, 0.5);
+        assert!(ctrl_min_2px < 0.03, "Minimum distance Iguanodon control flame must be barely visible at 2px: {}", ctrl_min_2px);
+
+        let mut e_min = 0.0_f32;
+        let mut e_mid = 0.0_f32;
+        let mut e_tall = 0.0_f32;
+        for d in [1.0_f32, 2.5, 4.5, 7.0, 10.0] {
+            for x in [120.0_f32, 132.0, 140.0, 152.0, 160.0] {
+                e_min += evaluate_sdf_instance_foreground(&ctrl_min, x, 200.0 - d, ptr, 0.5).1;
+                e_mid += evaluate_sdf_instance_foreground(&ctrl_mid, x, 200.0 - d, ptr, 0.5).1;
+                e_tall += evaluate_sdf_instance_foreground(&ctrl_tall, x, 200.0 - d, ptr, 0.5).1;
+            }
+        }
+        assert!(e_mid > e_min * 4.0, "Mid control flame distance must strongly exceed barely-visible min ({} vs {})", e_mid, e_min);
+        assert!(e_tall > e_mid * 1.5, "Max control flame distance must exceed mid distance ({} vs {})", e_tall, e_mid);
     }
 }

@@ -1,6 +1,7 @@
 // Copyright 2026 Emilie Roberts
 // SPDX-License-Identifier: Apache-2.0
 #version 450
+#extension GL_EXT_control_flow_attributes : enable
 
 struct SdfInstance {
     vec4 rect;             // [x, y, width, height]
@@ -105,6 +106,64 @@ vec4 blackbody_fire_color(float temp) {
     float g = pow(clamp((t - 0.22) * 1.45, 0.0, 1.0), 1.35);
     float b = pow(clamp((t - 0.62) * 2.4, 0.0, 1.0), 1.8);
     return vec4(r, g, b, 1.0);
+}
+
+// Multi-layered physically-inspired fire & ember palette driven by `brightness` (0.10..1.00):
+// - 0.10 (darkest): smoldering ember glow (`flame_embers`) with dark charred crevices, deep crimson-vermilion coals,
+//   and sharp high-dynamic-range golden-orange fissure highlights.
+// - 0.50 (midpoint): silky vertical wood/candle flame (`flame_tongue`) with warm ruby-sienna inner folds,
+//   luminous vermilion-orange sheets, and bright golden-yellow ribbon crests.
+// - 1.00 (max): blazing bonfire (`flame_bonfire`) retaining deep red-amber outer fringes while surging into
+//   brilliant orange-yellow folds and white-hot ivory-lemon peaks.
+vec3 eval_complex_fire_palette(
+    float body_heat,
+    float swirl,
+    float smoke_veil,
+    float highlight,
+    float brightness,
+    float intensity
+) {
+    float b = clamp(brightness, 0.08, 1.05);
+    float low_k = clamp((0.50 - b) / 0.40, 0.0, 1.0);
+    float high_k = clamp((b - 0.50) / 0.50, 0.0, 1.0);
+    float int_t = clamp((clamp(intensity, 0.08, 1.15) - 0.10) / 0.90, 0.0, 1.0);
+
+    vec3 stop0 = mix(mix(vec3(0.42, 0.038, 0.008), vec3(0.10, 0.006, 0.003), low_k), vec3(0.48, 0.048, 0.010), high_k);
+    vec3 stop1 = mix(mix(vec3(0.86, 0.200, 0.018), vec3(0.44, 0.045, 0.008), low_k), vec3(0.94, 0.260, 0.024), high_k);
+    vec3 stop2 = mix(mix(vec3(1.00, 0.480, 0.035), vec3(0.84, 0.190, 0.018), low_k), vec3(1.00, 0.580, 0.065), high_k);
+    vec3 stop3 = mix(mix(vec3(1.00, 0.720, 0.095), vec3(0.98, 0.440, 0.045), low_k), vec3(1.00, 0.840, 0.220), high_k);
+
+    float heat_curve = mix(mix(1.02, 1.52, low_k), 0.86, high_k);
+    float h = clamp(pow(clamp(body_heat, 0.0, 1.0), heat_curve) * (0.98 + 0.02 * int_t), 0.0, 1.0);
+    vec3 core_rgb;
+    if (h < 0.34) {
+        core_rgb = mix(stop0, stop1, h / 0.34);
+    } else if (h < 0.68) {
+        core_rgb = mix(stop1, stop2, (h - 0.34) / 0.34);
+    } else {
+        core_rgb = mix(stop2, stop3, (h - 0.68) / 0.32);
+    }
+
+    vec3 ruby_undertone = mix(vec3(0.46, 0.032, 0.018), vec3(0.14, 0.008, 0.008), low_k);
+    vec3 tangerine_eddy = mix(vec3(1.00, 0.440, 0.035), vec3(1.00, 0.700, 0.120), high_k);
+    core_rgb = mix(core_rgb, ruby_undertone, clamp((1.0 - swirl) * 0.22 * (1.0 - 0.25 * high_k), 0.0, 0.24));
+    core_rgb = mix(core_rgb, tangerine_eddy, clamp((swirl - 0.48) * 0.46 * (1.0 - 0.25 * low_k), 0.0, 0.25));
+
+    // Darken smoky inner folds toward deep saturated garnet/oxblood rather than grey so yellows & oranges stay pure
+    vec3 dark_garnet = mix(vec3(0.22, 0.018, 0.006), vec3(0.06, 0.005, 0.003), low_k);
+    float veil_strength = mix(mix(0.26, 0.58, low_k), 0.20, high_k);
+    core_rgb = mix(core_rgb, dark_garnet, clamp(smoke_veil * veil_strength, 0.0, 0.60));
+
+    float hl_exp = mix(mix(1.05, 1.32, low_k), 0.96, high_k);
+    float hl_gain = mix(mix(0.92, 0.90, low_k), 1.00, high_k);
+    float hl = clamp(pow(clamp(highlight, 0.0, 1.0), hl_exp) * hl_gain, 0.0, 1.0);
+    vec3 hl_mid  = mix(mix(vec3(1.00, 0.72, 0.09), vec3(1.00, 0.56, 0.06), low_k), vec3(1.00, 0.78, 0.12), high_k);
+    vec3 hl_peak = mix(mix(vec3(1.00, 0.92, 0.30), vec3(1.00, 0.86, 0.22), low_k), vec3(1.00, 0.98, 0.78), high_k);
+    vec3 hl_rgb = mix(hl_mid, hl_peak, smoothstep(0.28, 0.86, hl));
+    core_rgb = mix(core_rgb, hl_rgb, clamp(hl * mix(0.90, 0.98, high_k), 0.0, 0.98));
+
+    float lum_scale = (0.98 + 0.02 * int_t) * mix(mix(1.00, 0.94, low_k), 1.05, high_k);
+    return clamp(core_rgb * lum_scale, 0.0, 1.0);
 }
 
 vec4 color_cycling_spectrum(float hue) {
@@ -564,7 +623,7 @@ vec4 sample_refracted_scene_under_rain(vec2 refr_px, uint rain_inst_idx) {
     float rem_a = 1.0;
     int start_k = int(rain_inst_idx) - 1;
     int min_k = max(start_k - 160, 0);
-    for (int k = start_k; k >= min_k; --k) {
+    [[dont_unroll]] for (int k = start_k; k >= min_k; --k) {
         SdfInstance other = u_instances.instances[uint(k)];
         uint o_raw = uint(floor(other.params.w + 0.001));
         float o_rot = other.params.w - float(o_raw);
@@ -1291,11 +1350,12 @@ vec4 evaluate_translucent_jellyfish(
 // stores the record count in `shadow_color.x` and `MON_POSE_MAGIC` in `shadow_color.y`.
 // Pose record layout (see `monarch::pack_pose`):
 //   corner_radii     = [pos.x, pos.y, head.x, head.y]       (screen px / unit vector)
-//   fill_color_start = [dorsal.x, dorsal.y, scale, span]
-//   fill_color_end   = [side, sweep, z, alpha]
-//   border_color     = [light, chrysalis, legs, seed]
+//   fill_color_start = [dorsal.x, dorsal.y, scale, fore_elev (side==0) | 1 (side==1)]
+//   fill_color_end   = [side, hind_elev (side==0) | sweep (side==1), z, alpha]
+//   border_color     = [fore_omega (side==0) | light (side==1), chrysalis, legs, seed]
 //   shadow_color     = [anchor.x, anchor.y, shadow, shadow_offset_px]
-//   params           = [0, 0, 0, 22]          (zero-area rect & clip_rect: never rasterized)
+//   params           = [2+fore_alpha, 2+roll, pitch, 22] (side==0) | [0, 0, 0, 22] (side==1)
+//                      (non-negative params[0..1] keep halo > 0 so zero-area rect & clip_rect never rasterize)
 //
 // Inputs: start_c.a = brightness / intensity, end_c.y = individual variation (wing shape,
 // body:wing ratio, spot count, hue, vein weight). Density and size shape the CPU simulation.
@@ -1310,6 +1370,9 @@ const vec3 MON_BLACK = vec3(0.045, 0.034, 0.032);
 const vec2 MON_FW_ROOT = vec2(0.05, 0.10);
 const vec2 MON_HW_ROOT = vec2(0.04, -0.02);
 const vec2 MON_PIVOT = vec2(0.05, 0.06);
+const float MON_X_HINGE = 0.038;
+const float MON_FLEX = 1.35;
+const float MON_ANAT = 1.20;
 
 uint mon_hash_u(uint x) {
     x ^= x >> 16;
@@ -1331,22 +1394,27 @@ float mon_h(uint a, uint b) {
 
 
 struct MonPose {
-    vec2 pos;        // thorax centre (overlay-local px)
-    vec2 head;       // unit vector thorax -> head
-    vec2 dorsal;     // unit local +x (right wing in top view / dorsal side in side view)
-    float scale;     // px per forewing length
-    float span;      // open-wing foreshortening (top view), 1 = flat open
-    float side;      // 0 = dorsal top view, 1 = closed-wing side view
-    float sweep;     // side-view wing sweep-back (radians)
-    float z;         // depth: 0 far .. 1 near the glass
-    float alpha;     // pose weight (landing / take-off cross-fades)
-    float light;     // wing tilt lighting
-    float chrys;     // 1 = draw the empty chrysalis (hanging pose)
-    float legs;      // 1 = draw legs reaching to `anchor`
-    vec2 anchor;     // leg / silk attachment point (overlay-local px)
-    float shadow;    // drop-shadow strength
-    vec2 shadow_off; // drop-shadow offset (px)
-    uint seed;       // per-butterfly variation seed
+    vec2 pos;         // thorax centre (overlay-local px)
+    vec2 head;        // unit vector thorax -> head
+    vec2 dorsal;      // unit local +x (right wing in top view / dorsal side in side view)
+    float scale;      // px per forewing length
+    float fore_elev;  // signed forewing elevation angle in radians (top view)
+    float hind_elev;  // signed hindwing elevation angle in radians (top view)
+    float fore_omega; // signed normalized forewing angular velocity (top view)
+    float fore_alpha; // signed normalized forewing angular acceleration (top view)
+    float roll;       // signed turn bank angle in radians (> 0 = right wing dips)
+    float pitch;      // signed body/view pitch angle in radians
+    float side;       // 0 = dorsal top view, 1 = closed-wing side view
+    float sweep;      // side-view wing sweep-back (radians)
+    float z;          // depth: 0 far .. 1 near the glass
+    float alpha;      // pose weight (landing / take-off cross-fades)
+    float light;      // side-view wing tilt lighting
+    float chrys;      // 1 = draw the empty chrysalis (hanging pose)
+    float legs;       // 1 = draw legs reaching to `anchor`
+    vec2 anchor;      // leg / silk attachment point (overlay-local px)
+    float shadow;     // drop-shadow strength
+    vec2 shadow_off;  // drop-shadow offset (px)
+    uint seed;        // per-butterfly variation seed
 };
 
 struct MonVar {
@@ -1406,6 +1474,10 @@ vec4 mon_over(vec4 dst_premul, vec3 rgb, float a) {
     return vec4(rgb * a + dst_premul.rgb * (1.0 - a), a + dst_premul.a * (1.0 - a));
 }
 
+vec4 mon_premul_over(vec4 fg, vec4 bg) {
+    return fg + bg * (1.0 - fg.a);
+}
+
 MonVar mon_variation(uint seed, float irreg) {
     MonVar v;
     float fl = 1.0 + (mon_h(seed, 31u) - 0.5) * 0.20 * irreg;
@@ -1422,14 +1494,24 @@ MonVar mon_variation(uint seed, float irreg) {
 }
 
 float mon_fore_sd(vec2 q, MonVar v) {
-    return mon_sd_tri(q, MON_FW_ROOT, v.apex, v.tornus) - 0.035;
+    float d = mon_sd_tri(q, MON_FW_ROOT, v.apex, v.tornus) - 0.035;
+    if (d < 0.08 && q.x > 0.28 && q.y < 0.04) {
+        vec2 rq = q - MON_FW_ROOT;
+        d -= 0.0042 * cos(atan(rq.y, rq.x) * 34.0) * smoothstep(0.28, 0.55, q.x);
+    }
+    return d;
 }
 
 float mon_hind_sd(vec2 q, MonVar v) {
     vec2 c = vec2(0.31, -0.44) * v.hw;
     float de = mon_sd_ellipse(mon_rot(q - c, 0.30), vec2(0.30, 0.37) * v.hw);
     float dt = mon_sd_tri(q, vec2(0.03, 0.06), vec2(0.50, -0.10) * v.hw, vec2(0.07, -0.62) * v.hw);
-    return mon_smin(de, dt, 0.07);
+    float d = mon_smin(de, dt, 0.07);
+    vec2 rq = q - MON_HW_ROOT;
+    if (d < 0.08 && dot(rq, rq) > 0.28 * 0.28) {
+        d -= 0.0048 * cos(atan(rq.y, rq.x) * 28.0);
+    }
+    return d;
 }
 
 vec3 mon_orange(float rn, float hue, bool under, bool fore) {
@@ -1592,21 +1674,313 @@ vec3 mon_fore_color(vec2 q, MonVar v, bool under, float d, float aa, uint seed) 
     return c;
 }
 
+struct MonWingProj25D {
+    bool hit;
+    vec2 w;
+    bool under;
+    float sp_mag;
+    float u0;
+    float chord_lag;
+    float phi_root;
+    float z_total;
+};
+
+MonWingProj25D mon_project_wing_25d(
+    vec2 q,
+    float s,
+    float elev,
+    float omega,
+    float alpha,
+    float roll,
+    float pitch,
+    float sweep_extra,
+    bool is_fore
+) {
+    MonWingProj25D res;
+    res.hit = false;
+    res.w = vec2(0.0);
+    res.under = false;
+    res.sp_mag = 1.0;
+    res.u0 = 0.0;
+    res.chord_lag = 0.0;
+    res.phi_root = 0.0;
+    res.z_total = 0.0;
+
+    float phi_root = elev - s * roll;
+    float c_r = cos(phi_root);
+    float s_r = sin(phi_root);
+    float sp_mag = sqrt(c_r * c_r + 0.085 * 0.085);
+    bool under = (c_r < 0.0);
+    float dir_x = under ? -s : s;
+    float dir_sign = under ? -1.0 : 1.0;
+    float dx = (q.x - s * MON_X_HINGE * cos(roll)) * dir_x;
+    if (dx < -0.24) {
+        return res;
+    }
+
+    // Surface-normal 3D span arch (exact quadratic inverse)
+    float bend_tip = MON_FLEX * (-0.30 * omega + 0.22 * alpha + 0.05);
+    float kappa = max(-dir_sign * bend_tip * s_r, -0.37 * sp_mag);
+    float dx_pos = max(dx, 0.0);
+    float u0 = (2.0 * dx_pos) / (sp_mag + sqrt(max(sp_mag * sp_mag + 4.0 * kappa * dx_pos, 1e-6)));
+    if (u0 > 1.52) {
+        return res;
+    }
+
+    // Quadrature drag + turnaround whip, chordwise sail billow & travelling ripple
+    float cp = cos(pitch);
+    float sp_p = sin(pitch);
+    float cp_safe = max(cp, 0.25);
+    float wy_lin = (q.y - u0 * s_r * sp_p) / cp_safe;
+    float y_spar = 0.09 - 0.07 * min(u0, 1.1);
+    float chord_lag = clamp(y_spar - wy_lin, 0.0, 0.88);
+    float c_norm = min(chord_lag / 0.62, 1.0);
+    float u_el = min(u0, 1.28);
+    float u_el_15 = u_el * sqrt(u_el);
+    float u_el_25 = u_el * u_el_15;
+    float sail = 4.0 * c_norm * (1.0 - c_norm) * u_el_15;
+
+    float w_perp = MON_FLEX * (
+        -0.34 * omega * u_el * u_el
+        + 0.24 * alpha * u_el_25
+        + 0.065 * u_el * (1.0 - 0.58 * u_el)
+        - 0.27 * (omega - 0.45 * alpha) * u_el * chord_lag
+        - 0.16 * omega * sail
+    );
+    float z_total = -s * MON_X_HINGE * sin(roll) + u0 * s_r + w_perp * c_r;
+    float persp = 1.0 / (1.0 + 0.135 * clamp(z_total, -0.65, 0.95));
+    float slope = MON_FLEX * (-0.68 * omega * u_el + 0.60 * alpha * u_el_15 - 0.27 * omega * chord_lag);
+
+    float rip_arg = 3.5 * u_el + 4.4 * chord_lag;
+    float ripple = 0.028 * u_el_15 * chord_lag * (-alpha * cos(rip_arg) - omega * sin(rip_arg));
+    float u_arc = u0 * persp * (1.0 + 0.11 * min(slope * slope, 1.8))
+        + MON_FLEX * (-0.092 * omega + 0.060 * alpha) * sail
+        + ripple;
+
+    float u_cl = min(u0, 1.0);
+    float dy_cant = MON_FLEX * (
+        (0.135 * omega - 0.095 * alpha) * (0.40 * u_el * u_el + 0.85 * u_el_25)
+        - 0.052 * (omega + 0.45 * alpha) * 4.0 * u_cl * (1.0 - u_cl)
+        + 0.056 * (omega - 0.45 * alpha) * u_el * chord_lag
+    );
+
+    vec2 w = vec2(
+        MON_X_HINGE + max(u_arc, 0.0) + min(dx, 0.0) * persp / sp_mag,
+        ((q.y - z_total * sp_p) / cp_safe) * persp - dy_cant
+    );
+
+    if (!is_fore) {
+        w = MON_PIVOT + mon_rot(w - MON_PIVOT, sweep_extra);
+    }
+
+    // Anatomical monarch silhouette curve (forewing arched costa + S-curved termen, hindwing arch)
+    if (is_fore) {
+        float un = clamp((w.x - 0.05) / 0.96, 0.0, 1.0);
+        w.y -= 0.070 * MON_ANAT * 4.0 * un * (1.0 - un) * (1.16 - 0.32 * un);
+        float tm = clamp((0.05 - w.y) / 0.48, 0.0, 1.0);
+        float bell = 4.0 * tm * (1.0 - tm);
+        float s_curve = bell * (0.5 - tm) * 4.0;
+        w.x -= MON_ANAT * (0.045 * bell + 0.026 * s_curve) * smoothstep(0.26, 0.68, un);
+    } else {
+        float hun = clamp((w.x - 0.04) / 0.66, 0.0, 1.0);
+        w.y -= 0.038 * MON_ANAT * 4.0 * hun * (1.0 - hun);
+    }
+
+    res.hit = true;
+    res.w = w;
+    res.under = under;
+    res.sp_mag = sp_mag;
+    res.u0 = u0;
+    res.chord_lag = chord_lag;
+    res.phi_root = phi_root;
+    res.z_total = z_total;
+    return res;
+}
+
+vec3 mon_shade_wing_3d(
+    vec3 base_c,
+    MonWingProj25D proj,
+    float s,
+    float elev,
+    float omega,
+    float alpha,
+    float pitch,
+    float ao_ov,
+    vec3 L
+) {
+    float u_el = min(proj.u0, 1.28);
+    float u_el_15 = u_el * sqrt(u_el);
+    float d_phi = (-(0.52 * omega * u_el - 0.36 * alpha * u_el_15) + 0.34 * omega * proj.chord_lag) * MON_FLEX;
+    float cp = cos(pitch);
+    float sp_p = sin(pitch);
+    float phi = proj.phi_root + d_phi;
+    float c_phi = cos(phi);
+    float s_phi = sin(phi);
+    vec3 n_dorsal = normalize(vec3(
+        -s * s_phi,
+        ((-0.26 * omega + 0.18 * alpha) * u_el - 0.22 * omega * proj.chord_lag) * MON_FLEX * cp + c_phi * sp_p,
+        c_phi * cp
+    ));
+    vec3 N = proj.under ? -n_dorsal : n_dorsal;
+
+    float ao_root = 1.0 - 0.20 * clamp(elev, 0.0, 1.35) * (1.0 - smoothstep(0.02, 0.22, proj.w.x - MON_X_HINGE));
+    float ao = ao_root * ao_ov;
+
+    float ndl = dot(N, L);
+    float diff = 0.62 + 0.34 * max(ndl, 0.0) + 0.08 * max(-ndl, 0.0);
+    vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
+    float ndh = max(dot(N, H), 0.0);
+    float ndh2 = ndh * ndh;
+    float ndh4 = ndh2 * ndh2;
+    float sheen = (ndh4 * ndh2 * ndh) * 0.27;
+    float graz = max(1.0 - abs(N.z), 0.0);
+    vec3 trans = (graz * sqrt(graz)) * (0.24 + 0.36 * max(-ndl, 0.0)) * 0.27 * vec3(1.05, 0.68, 0.22);
+
+    return base_c * (diff * ao)
+        + sheen * ao * mix(base_c, vec3(1.0), 0.18)
+        + trans * (0.22 + 0.78 * base_c.r);
+}
+
+vec4 mon_eval_wing_side_25d(
+    vec2 q,
+    float s,
+    MonPose p,
+    MonVar v,
+    float aa,
+    float hind_omega,
+    float hind_alpha,
+    float sweep_extra,
+    vec3 L,
+    out float z_out,
+    out float wx_out
+) {
+    MonWingProj25D pf = mon_project_wing_25d(q, s, p.fore_elev, p.fore_omega, p.fore_alpha, p.roll, p.pitch, 0.0, true);
+    MonWingProj25D ph = mon_project_wing_25d(q, s, p.hind_elev, hind_omega, hind_alpha, p.roll, p.pitch, sweep_extra, false);
+
+    float df = 1.0;
+    float aw_f = aa;
+    if (pf.hit && pf.u0 <= 1.28 && (q.x - s * MON_X_HINGE * cos(p.roll)) * (pf.under ? -s : s) >= -0.05) {
+        aw_f = aa * length(vec2(0.72 / pf.sp_mag, 0.70));
+        df = mon_fore_sd(pf.w, v);
+    }
+
+    vec4 c_side = vec4(0.0);
+    z_out = 0.0;
+    wx_out = MON_X_HINGE;
+    float ah = 0.0;
+
+    if (ph.hit && ph.u0 <= 1.28 && (q.x - s * MON_X_HINGE * cos(p.roll)) * (ph.under ? -s : s) >= -0.05) {
+        float aw_h = aa * length(vec2(0.72 / ph.sp_mag, 0.70));
+        float dh = mon_hind_sd(ph.w, v);
+        if (dh < aw_h) {
+            ah = 1.0 - smoothstep(-aw_h, aw_h, dh);
+            vec3 base_c = mon_hind_color(ph.w, v, ph.under, dh, aw_h, p.seed);
+            float ao_ov = mix(0.82, 1.0, smoothstep(-0.02, 0.08, df));
+            vec3 lit = mon_shade_wing_3d(base_c, ph, s, p.hind_elev, hind_omega, hind_alpha, p.pitch, ao_ov, L);
+            c_side = mon_over(c_side, lit, ah);
+            z_out = ph.z_total;
+            wx_out = ph.w.x;
+        }
+    }
+
+    if (df < aw_f) {
+        float af = 1.0 - smoothstep(-aw_f, aw_f, df);
+        vec3 base_c = mon_fore_color(pf.w, v, pf.under, df, aw_f, p.seed);
+        vec3 lit = mon_shade_wing_3d(base_c, pf, s, p.fore_elev, p.fore_omega, p.fore_alpha, p.pitch, 1.0, L);
+        c_side = mon_over(c_side, lit, af);
+        if (ah > 0.0) {
+            z_out = mix(z_out, pf.z_total, af);
+            wx_out = mix(wx_out, pf.w.x, af);
+        } else {
+            z_out = pf.z_total;
+            wx_out = pf.w.x;
+        }
+    }
+
+    return c_side;
+}
+
 // Silhouette coverage used for the soft drop shadow (wings + body only).
 float mon_silhouette(vec2 q, MonPose p, MonVar v, float blur) {
     float d;
+    vec2 qb = q;
     if (p.side > 0.5) {
         vec2 qf = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.06);
         vec2 qh = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.30);
         d = min(mon_fore_sd(qf, v), mon_hind_sd(qh, v));
     } else {
-        float sp = max(p.span, 0.07);
-        vec2 qw = vec2(abs(q.x) / sp, q.y);
-        d = min(mon_fore_sd(qw, v), mon_hind_sd(qw, v)) * max(sp, 0.25);
+        float hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
+        float hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
+        float sweep_extra = MON_FLEX * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+        d = 1e3;
+        [[dont_unroll]] for (int i = 0; i < 2; ++i) {
+            float s = (i == 0) ? -1.0 : 1.0;
+            MonWingProj25D pf = mon_project_wing_25d(q, s, p.fore_elev, p.fore_omega, p.fore_alpha, p.roll, p.pitch, 0.0, true);
+            if (pf.hit) {
+                d = min(d, mon_fore_sd(pf.w, v) * max(pf.sp_mag, 0.25));
+            }
+            MonWingProj25D ph = mon_project_wing_25d(q, s, p.hind_elev, hind_omega, hind_alpha, p.roll, p.pitch, sweep_extra, false);
+            if (ph.hit) {
+                d = min(d, mon_hind_sd(ph.w, v) * max(ph.sp_mag, 0.25));
+            }
+        }
+        qb = vec2(q.x + 0.012 * sin(p.roll), q.y / max(cos(p.pitch * 0.65), 0.5));
     }
-    float db = mon_sd_ellipse(q - vec2(0.0, -0.20 * v.body), vec2(0.07, 0.48) * v.body);
+    float db = mon_sd_ellipse(qb - vec2(0.0, -0.20 * v.body), vec2(0.07, 0.48) * v.body);
     d = min(d, db);
     return 1.0 - smoothstep(-blur, blur, d);
+}
+
+vec4 mon_shade_body_and_antennae(vec2 qb, MonPose p, float b, float aa, bool side) {
+    vec4 c_body = vec4(0.0);
+    // Body: head, thorax, abdomen with white dots and a soft cylindrical highlight
+    float d_head = length(qb - vec2(0.0, 0.17 * b)) - 0.056 * b;
+    float d_thx = mon_sd_ellipse(qb - vec2(0.0, 0.04 * b), vec2(0.078, 0.13) * b);
+    float d_abd = mon_sd_ellipse(qb - vec2(0.0, -0.37 * b), vec2(0.054, 0.30) * b);
+    float d_body = min(min(d_head, d_thx), d_abd);
+    if (d_body < aa) {
+        float cyl = clamp(1.0 - abs(qb.x) / (0.08 * b), 0.0, 1.0);
+        vec3 bc = MON_BLACK + vec3(0.10, 0.09, 0.09) * cyl * cyl;
+        if (min(d_head, d_thx) < 0.0) {
+            float cell_sz = 0.040 * b;
+            vec2 g = qb / cell_sz;
+            vec2 gi = floor(g);
+            vec2 gf = fract(g) - 0.5;
+            float hh = mon_h(p.seed ^ 0x51u, uint(int(gi.x) + 64) * 131u + uint(int(gi.y) + 64));
+            if (hh < 0.50) {
+                float dd = (length(gf) - 0.22) * cell_sz;
+                bc = mix(bc, vec3(0.96), 1.0 - smoothstep(-aa, aa, dd));
+            }
+        } else if (d_abd < 0.0) {
+            float fy = (qb.y + 0.14 * b) / (0.065 * b);
+            float ring = abs(fract(fy) - 0.5) * 0.065 * b;
+            float side_x = abs(abs(qb.x) - 0.040 * b);
+            float dd = length(vec2(side_x, ring)) - 0.010 * b;
+            if (qb.y < -0.12 * b && qb.y > -0.62 * b) {
+                bc = mix(bc, vec3(0.92), (1.0 - smoothstep(-aa, aa, dd)) * 0.85);
+            }
+        }
+        c_body = mon_over(c_body, bc, 1.0 - smoothstep(-aa, aa, d_body));
+    }
+
+    // Clubbed antennae
+    vec2 a_base = vec2(0.018, 0.21 * b);
+    float d_ant;
+    if (side) {
+        vec2 t1 = vec2(0.17, 0.64 * b);
+        vec2 t2 = vec2(0.08, 0.66 * b);
+        d_ant = min(min(mon_seg(qb, a_base, t1), mon_seg(qb, a_base, t2)) - 0.0085,
+                    min(length(qb - t1), length(qb - t2)) - 0.020);
+    } else {
+        vec2 qa = vec2(abs(qb.x), qb.y);
+        vec2 tip = vec2(0.17, 0.62 * b);
+        d_ant = min(mon_seg(qa, a_base, tip) - 0.0085, length(qa - tip) - 0.020);
+    }
+    if (d_ant < aa) {
+        float lw_a = 1.0 - smoothstep(-aa, aa, d_ant);
+        c_body = mon_over(c_body, MON_BLACK, lw_a);
+    }
+    return c_body;
 }
 
 // Shades one butterfly in its local frame `q` (x = dorsal/right, y = head), returns premultiplied RGBA.
@@ -1659,96 +2033,59 @@ vec4 mon_shade(vec2 q, MonPose p, MonVar v, float aa, vec2 anchor_q) {
         }
     }
 
-    // 2. Wings (hindwing behind forewing)
-    vec2 qf;
-    vec2 qh;
-    float aw;
+    // 2. Closed-wing side view (perched / hanging styles 3 and 4)
     if (side) {
-        qf = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.06);
-        qh = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.30);
-        aw = aa;
-    } else {
-        float sp = max(p.span, 0.07);
-        qf = vec2(abs(q.x) / sp, q.y);
-        qh = qf;
-        aw = aa / max(sp, 0.18);
-    }
-    float dh = mon_hind_sd(qh, v);
-    if (dh < aw) {
-        vec3 c = mon_hind_color(qh, v, side, dh, aw, p.seed) * p.light;
-        acc = mon_over(acc, c, (1.0 - smoothstep(-aw, aw, dh)));
-    }
-    float df = mon_fore_sd(qf, v);
-    if (df < aw) {
-        vec3 c = mon_fore_color(qf, v, side, df, aw, p.seed) * p.light;
-        acc = mon_over(acc, c, (1.0 - smoothstep(-aw, aw, df)));
-    }
-
-    // 3. Body: head, thorax, abdomen with white dots and a soft cylindrical highlight
-    float d_head = length(q - vec2(0.0, 0.17 * b)) - 0.056 * b;
-    float d_thx = mon_sd_ellipse(q - vec2(0.0, 0.04 * b), vec2(0.078, 0.13) * b);
-    float d_abd = mon_sd_ellipse(q - vec2(0.0, -0.37 * b), vec2(0.054, 0.30) * b);
-    float d_body = min(min(d_head, d_thx), d_abd);
-    if (d_body < aa) {
-        float cyl = clamp(1.0 - abs(q.x) / (0.08 * b), 0.0, 1.0);
-        vec3 bc = MON_BLACK + vec3(0.10, 0.09, 0.09) * cyl * cyl;
-        if (min(d_head, d_thx) < 0.0) {
-            float cell_sz = 0.040 * b;
-            vec2 g = q / cell_sz;
-            vec2 gi = floor(g);
-            vec2 gf = fract(g) - 0.5;
-            float hh = mon_h(p.seed ^ 0x51u, uint(int(gi.x) + 64) * 131u + uint(int(gi.y) + 64));
-            if (hh < 0.50) {
-                float dd = (length(gf) - 0.22) * cell_sz;
-                bc = mix(bc, vec3(0.96), 1.0 - smoothstep(-aa, aa, dd));
-            }
-        } else if (d_abd < 0.0) {
-            float fy = (q.y + 0.14 * b) / (0.065 * b);
-            float ring = abs(fract(fy) - 0.5) * 0.065 * b;
-            float side_x = abs(abs(q.x) - 0.040 * b);
-            float dd = length(vec2(side_x, ring)) - 0.010 * b;
-            if (q.y < -0.12 * b && q.y > -0.62 * b) {
-                bc = mix(bc, vec3(0.92), (1.0 - smoothstep(-aa, aa, dd)) * 0.85);
-            }
+        vec2 qf = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.06);
+        vec2 qh = MON_PIVOT + mon_rot(q - MON_PIVOT, p.sweep - 0.30);
+        float dh = mon_hind_sd(qh, v);
+        if (dh < aa) {
+            vec3 c = mon_hind_color(qh, v, true, dh, aa, p.seed) * p.light;
+            acc = mon_over(acc, c, 1.0 - smoothstep(-aa, aa, dh));
         }
-        acc = mon_over(acc, bc, 1.0 - smoothstep(-aa, aa, d_body));
+        float df = mon_fore_sd(qf, v);
+        if (df < aa) {
+            vec3 c = mon_fore_color(qf, v, true, df, aa, p.seed) * p.light;
+            acc = mon_over(acc, c, 1.0 - smoothstep(-aa, aa, df));
+        }
+        vec4 c_body = mon_shade_body_and_antennae(q, p, b, aa, true);
+        return mon_premul_over(c_body, acc);
     }
 
-    // 4. Clubbed antennae
-    vec2 a_base = vec2(0.018, 0.21 * b);
-    float d_ant;
-    if (side) {
-        vec2 t1 = vec2(0.17, 0.64 * b);
-        vec2 t2 = vec2(0.08, 0.66 * b);
-        d_ant = min(min(mon_seg(q, a_base, t1), mon_seg(q, a_base, t2)) - 0.0085,
-                    min(length(q - t1), length(q - t2)) - 0.020);
-    } else {
-        vec2 qa = vec2(abs(q.x), q.y);
-        vec2 tip = vec2(0.17, 0.62 * b);
-        d_ant = min(mon_seg(qa, a_base, tip) - 0.0085, length(qa - tip) - 0.020);
+    // 3. Top-view 2.5D aeroelastic wing evaluation in back-to-front roll order
+    vec3 L = normalize(vec3(dot(-MON_SHADOW_DIR, p.dorsal), dot(-MON_SHADOW_DIR, p.head), 1.25));
+    float hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
+    float hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
+    float sweep_extra = MON_FLEX * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+
+    float far_sgn = (p.roll >= 0.0) ? 1.0 : -1.0;
+    vec4 c_far = vec4(0.0);
+    vec4 c_near = vec4(0.0);
+    float z_near = 0.0;
+    float wx_near = MON_X_HINGE;
+    [[dont_unroll]] for (int side_idx = 0; side_idx < 2; ++side_idx) {
+        float sgn = (side_idx == 0) ? far_sgn : -far_sgn;
+        float z_tmp;
+        float wx_tmp;
+        vec4 c_tmp = mon_eval_wing_side_25d(q, sgn, p, v, aa, hind_omega, hind_alpha, sweep_extra, L, z_tmp, wx_tmp);
+        if (side_idx == 0) {
+            c_far = c_tmp;
+        } else {
+            c_near = c_tmp;
+            z_near = z_tmp;
+            wx_near = wx_tmp;
+        }
     }
-    if (d_ant < aa) {
-        float lw_a = 1.0 - smoothstep(-aa, aa, d_ant);
-        acc = mon_over(acc, MON_BLACK, lw_a);
-    }
-    return acc;
+
+    vec2 qb = vec2(q.x + 0.012 * sin(p.roll), q.y / max(cos(p.pitch * 0.65), 0.5));
+    vec4 c_body = mon_shade_body_and_antennae(qb, p, b, aa, false);
+    float over_body = smoothstep(0.22, 0.44, z_near) * smoothstep(0.04, 0.16, wx_near - MON_X_HINGE);
+    vec4 top_comp = mix(
+        mon_premul_over(c_body, mon_premul_over(c_near, c_far)),
+        mon_premul_over(c_near, mon_premul_over(c_body, c_far)),
+        over_body
+    );
+    return mon_premul_over(top_comp, acc);
 }
-
-
-
-
-// vec3(span, light, bob) for flapping flight with occasional glides
-
-// Slow basking: wings mostly open with an occasional slow close & re-open
-
-
-
-
-
-
-// Top-view dorsal frame: right wing on screen-right when the head points up.
-
-// Computes up to two poses (flight + perch during landing / take-off cross-fades) for one slot.
 
 vec4 mon_render_pose(vec2 px, MonPose p, float irreg, float eff_int) {
     if (p.alpha <= 0.003) {
@@ -1756,7 +2093,7 @@ vec4 mon_render_pose(vec2 px, MonPose p, float irreg, float eff_int) {
     }
     vec2 d = px - p.pos;
     float S = max(p.scale, 1.0);
-    float reach = S * ((p.chrys > 0.5) ? 2.1 : 1.45) + length(p.shadow_off) + 4.0;
+    float reach = S * ((p.chrys > 0.5) ? 2.1 : 1.60) + length(p.shadow_off) + 4.0;
     if (dot(d, d) > reach * reach) {
         return vec4(0.0);
     }
@@ -1792,18 +2129,23 @@ MonPose mon_unpack_pose(SdfInstance d) {
     p.head = d.corner_radii.zw;
     p.dorsal = d.fill_color_start.xy;
     p.scale = d.fill_color_start.z;
-    p.span = d.fill_color_start.w;
+    p.fore_elev = d.fill_color_start.w;
     p.side = d.fill_color_end.x;
     p.sweep = d.fill_color_end.y;
+    p.hind_elev = d.fill_color_end.y;
     p.z = d.fill_color_end.z;
     p.alpha = d.fill_color_end.w;
     p.light = d.border_color.x;
+    p.fore_omega = d.border_color.x;
     p.chrys = d.border_color.y;
     p.legs = d.border_color.z;
     p.seed = uint(d.border_color.w + 0.5);
     p.anchor = d.shadow_color.xy;
     p.shadow = d.shadow_color.z;
     p.shadow_off = MON_SHADOW_DIR * d.shadow_color.w;
+    p.fore_alpha = d.params.x - 2.0;
+    p.roll = d.params.y - 2.0;
+    p.pitch = d.params.z;
     return p;
 }
 
@@ -1815,14 +2157,11 @@ vec4 evaluate_global_monarchs(vec2 screen_px, uint self_idx, vec4 count_and_magi
     float eff_int = clamp(intensity, 0.12, 1.0);
     float irreg = clamp(irreg_in, 0.0, 1.0);
     vec4 acc = vec4(0.0);
-    for (int j = 0; j < MON_MAX_POSES; ++j) {
-        if (j >= n) {
-            break;
-        }
+    [[dont_unroll]] for (int j = 0; j < n; ++j) {
         SdfInstance d = u_instances.instances[self_idx - uint(n) + uint(j)];
         // Cheap bounding-circle cull before unpacking & shading
         vec2 dp = screen_px - d.corner_radii.xy;
-        float reach = d.fill_color_start.z * ((d.border_color.y > 0.5) ? 2.1 : 1.45) + d.shadow_color.w + 4.0;
+        float reach = d.fill_color_start.z * ((d.border_color.y > 0.5) ? 2.1 : 1.60) + d.shadow_color.w + 4.0;
         if (dot(dp, dp) > reach * reach) {
             continue;
         }
@@ -1866,11 +2205,17 @@ void main() {
         abs(inst.clip_rect.y - inst.rect.y) < 1.0 &&
         abs(inst.clip_rect.z - inst.rect.z) < 1.0 &&
         abs(inst.clip_rect.w - inst.rect.w) < 1.0;
+    bool is_theme_ctrl_clip = (border_fx == 0u && mat != 2u && inst.params.x > 0.0
+        && inst.border_color.r > 0.80 && inst.border_color.g < 0.22 && inst.border_color.b < 0.22);
     if (clip_is_self && ((border_fx >= 1u && border_fx <= 6u) || mat == 2u || mat == 5u || mat == 7u || mat == 10u)) {
         bool rises_up = (border_fx == 1u || border_fx == 2u || mat == 2u || mat == 7u);
-        c_min.x -= 36.0;
-        c_min.y -= (rises_up ? 96.0 : 36.0);
-        c_max += vec2(36.0);
+        c_min.x -= 52.0;
+        c_min.y -= (rises_up ? 128.0 : 52.0);
+        c_max += vec2(52.0);
+    } else if (clip_is_self && is_theme_ctrl_clip) {
+        c_min.x -= 24.0;
+        c_min.y -= 28.0;
+        c_max += vec2(24.0);
     }
     if (v_px.x < c_min.x || v_px.y < c_min.y || v_px.x > c_max.x || v_px.y > c_max.y) {
         discard;
@@ -1894,26 +2239,62 @@ void main() {
     bool has_prismatic_border = (border_fx == 4u);
     bool has_candle_border = (border_fx == 5u);
     bool has_frost_border = (border_fx == 6u);
-    bool has_fire_border = (border_fx == 1u)
-        || (mat == 2u)
-        || (!has_smoke_border && !has_prismatic_border && !has_candle_border && !has_frost_border && border_fx != 3u && border_w > 0.0 && (mat == 5u || (inst.border_color.r > 0.9 && inst.border_color.g < 0.20)));
+    bool is_theme_control_fire = (!has_smoke_border && !has_prismatic_border && !has_candle_border
+        && !has_frost_border && border_fx == 0u && mat != 2u && border_w > 0.0
+        && (mat == 5u || (inst.border_color.r > 0.80 && inst.border_color.g < 0.22 && inst.border_color.b < 0.22)));
+    bool has_fire_border = (border_fx == 1u) || (mat == 2u) || is_theme_control_fire;
     bool has_pulsing_fiery_border = (border_fx == 3u)
         || (!has_smoke_border && !has_fire_border && !has_prismatic_border && !has_candle_border && !has_frost_border && border_w > 0.0 && mat != 0u);
 
     float glow_gain = 0.80;
+    float dist_gain = 0.50;
+    float bright_gain = 0.50;
     if (mat == 15u) {
         glow_gain = (inst.fill_color_end.z > 0.01)
             ? clamp(inst.fill_color_end.z, 0.08, 1.15)
             : 0.75;
-    } else if ((border_fx >= 1u && border_fx <= 6u) || mat == 10u) {
+        dist_gain = (inst.fill_color_end.w > 0.01)
+            ? clamp(inst.fill_color_end.w, 0.08, 1.15)
+            : 0.50;
+        if (abs(inst.border_color.r - 0.25) < 0.06 && abs(inst.border_color.b - 0.75) < 0.06) {
+            bright_gain = clamp(inst.border_color.g, 0.08, 1.05);
+        }
+    } else if ((border_fx >= 1u && border_fx <= 6u) || mat == 10u || has_fire_border || has_pulsing_fiery_border) {
         glow_gain = (inst.border_color.a > 0.01)
             ? clamp(inst.border_color.a, 0.08, 1.15)
             : 0.75;
+        if (mat < 14u) {
+            if (inst.corner_radii.w < -0.01) {
+                dist_gain = clamp(-inst.corner_radii.w, 0.08, 1.15);
+            }
+            if (inst.corner_radii.z < -0.01) {
+                bright_gain = clamp(-inst.corner_radii.z, 0.08, 1.05);
+            }
+        }
     } else if (mat == 2u || mat == 7u) {
         glow_gain = (inst.border_color.a > 0.01 && border_w > 0.01)
             ? clamp(inst.border_color.a, 0.08, 1.15)
             : 0.82;
+        if (inst.corner_radii.w < -0.01) {
+            dist_gain = clamp(-inst.corner_radii.w, 0.08, 1.15);
+        }
+        if (inst.corner_radii.z < -0.01) {
+            bright_gain = clamp(-inst.corner_radii.z, 0.08, 1.05);
+        }
     }
+    float dist_t = clamp((dist_gain - 0.10) / 0.90, 0.0, 1.0);
+    // At minimum distance (10%), fire & surface border reach drops very low and barely visible;
+    // at high distance (100%), flames reach vertically in a slender candle-tapered spire.
+    float reach_mul = (mat < 14u || has_fire_border)
+        ? (0.025 + 0.895 * pow(dist_t, 0.90))
+        : (0.55 + 0.90 * dist_gain);
+    float ctrl_reach_mul = 0.018 + 0.830 * pow(dist_t, 0.96);
+    float fire_min_dist_vis = mix(0.20, 1.00, smoothstep(0.0, 0.22, dist_t));
+    float fire_int_t = clamp((glow_gain - 0.10) / 0.90, 0.0, 1.0);
+    float fire_alpha_scale = mix(0.12, 1.00, pow(fire_int_t, 0.86)) * fire_min_dist_vis;
+    float other_bright_mul = (bright_gain <= 0.50)
+        ? mix(0.64, 1.00, clamp((bright_gain - 0.10) / 0.40, 0.0, 1.0))
+        : mix(1.00, 1.32, clamp((bright_gain - 0.50) / 0.50, 0.0, 1.0));
 
     // 3. Outside the SDF boundary: analytic drop shadow + optional external fire/smoke/candle/aura/frost corona
     if (dist > 0.5) {
@@ -1927,8 +2308,8 @@ void main() {
         float half_w = max(inst.rect.z * 0.5, 6.0);
         float above_y = max(inst.rect.y - py, 0.0);
 
-        if ((has_smoke_border || mat == 7u) && dist < 90.0) {
-            // Tall buoyant rising smoke chimney: billows up to ~88px upward while keeping sides/bottom compact
+        if ((has_smoke_border || mat == 7u) && dist < 122.0) {
+            // Tall buoyant rising smoke chimney: billows upward while keeping sides/bottom compact
             float icon_phase = inst.rect.x * 0.037 + inst.rect.y * 0.053;
             float curl_px = sin(t_sec * 1.05 - above_y * 0.055 + icon_phase) * min(above_y * 0.22, 11.0);
             float dx_plume = max(abs((px + curl_px) - cx) - half_w * 0.92, 0.0);
@@ -1937,7 +2318,7 @@ void main() {
             float smoke_init = (mat == 7u && border_w <= 0.01)
                 ? clamp(inst.fill_color_start.a / 0.42, 0.0, 1.0)
                 : 1.0;
-            float reach = (8.0 + 80.0 * upward_bias) * smoke_init * (0.72 + 0.28 * glow_gain);
+            float reach = (8.0 + 80.0 * upward_bias) * reach_mul * smoke_init * (0.72 + 0.28 * glow_gain);
             if (dist < reach && smoke_init > 0.01) {
                 float drift = sin(t_sec * 0.95 - raw_uv.y * 2.6 + icon_phase) * (0.20 + 0.30 * upward_bias);
                 float nx = (px - inst.rect.x + curl_px * 0.45) * 0.026 + drift + icon_phase * 0.2;
@@ -1954,46 +2335,209 @@ void main() {
                     0.92
                 );
                 if (mist_a > 0.008) {
-                    vec3 smoke_rgb = mix(vec3(0.56, 0.63, 0.74), vec3(0.91, 0.96, 1.00), clamp(plume_n * 0.85 + 0.15, 0.0, 1.0));
+                    vec3 smoke_rgb = clamp(mix(vec3(0.56, 0.63, 0.74), vec3(0.91, 0.96, 1.00), clamp(plume_n * 0.85 + 0.15, 0.0, 1.0)) * other_bright_mul, 0.0, 1.0);
                     vec4 mist_c = vec4(smoke_rgb, 1.0);
                     float combined = sh_alpha * (1.0 - mist_a) + mist_a;
                     sh_col = mix(sh_col, mist_c, clamp(mist_a / max(combined, 1e-4), 0.0, 1.0));
                     sh_alpha = clamp(combined, 0.0, 1.0);
                 }
             }
-        } else if (has_fire_border && dist < 68.0) {
-            // Tall licking flame tongues: extend up to ~64px above the top edge while tapering into flame tips
-            float icon_phase = inst.rect.x * 0.043 + inst.rect.y * 0.061;
-            float wind = clamp((px - pc.pointer.x) * 0.0045, -0.35, 0.35);
-            float lick_px = sin(t_sec * 3.4 - above_y * 0.085 + icon_phase) * min(above_y * 0.18, 8.5)
-                + wind * above_y * 0.32;
-            float eff_half_w = max(half_w * (1.0 - min(above_y / 145.0, 0.38)), 4.0);
-            float dx_flame = max(abs((px + lick_px) - cx) - eff_half_w * 0.90, 0.0);
-            float col_mask = clamp(1.0 - dx_flame / 13.0, 0.0, 1.0);
-            float top_boost = smoothstep(0.82, -0.04, raw_uv.y) * col_mask;
-            float base_up = (mat == 2u) ? (7.5 + 57.5 * top_boost) : (6.5 + 57.5 * top_boost);
-            float upward_reach = base_up * (0.70 + 0.30 * glow_gain);
-            if (dist < upward_reach) {
-                float nx = (px - inst.rect.x + lick_px * 0.40) * 0.046 + wind * top_boost;
-                float ny = (py - inst.rect.y) * 0.032 + t_sec * 1.92;
-                float flame_noise = sample_warped_fire(nx, ny);
-                float corona_falloff = pow(clamp(1.0 - (dist / max(upward_reach, 1e-3)), 0.0, 1.0), 1.15);
-                float temp = clamp(corona_falloff * (0.36 + flame_noise * 0.95), 0.0, 1.0);
-                if (temp > 0.07) {
-                    vec4 flame_c = blackbody_fire_color(temp * 0.94);
-                    float corona_alpha = clamp(temp * corona_falloff * 0.94 * glow_gain, 0.0, 0.95);
-                    float combined_alpha = sh_alpha * (1.0 - corona_alpha) + corona_alpha;
+        } else if (has_fire_border && dist < 124.0) {
+            // Slender, vertical, candle-tapered flame tongues (`flame_tongue.jpg`):
+            // - Tight against horizontal sides & bottom; rises vertically and tapers narrower as height and distance increase.
+            // - Intensity drives transparency; Brightness sweeps from Embers (`flame_embers`) -> Flame Tongue -> Bonfire (`flame_bonfire`).
+            float icon_phase = inst.rect.x * 0.031 + inst.rect.y * 0.047;
+            float wind = clamp((px - pc.pointer.x) * 0.0012, -0.14, 0.14);
+            float sway_scale = is_theme_control_fire ? 0.28 : 0.85;
+            float spine_roll = sin(above_y * 0.078 - t_sec * 2.85 + icon_phase * 1.3) * min(above_y * 0.15, 5.2) * sway_scale;
+            float sway_px = (sin(t_sec * 1.05 - above_y * 0.038 + icon_phase) * min(above_y * 0.14, 8.0)
+                + wind * above_y * 0.20) * sway_scale + spine_roll;
+
+            float aspect = inst.rect.z / max(inst.rect.w, 1.0);
+            float wide_shape = smoothstep(1.45, 2.80, aspect);
+            float target_flame_h = is_theme_control_fire
+                ? max(10.5 * ctrl_reach_mul, 1.5)
+                : max(70.0 * reach_mul, 3.5);
+            float h_frac = clamp(above_y / target_flame_h, 0.0, 1.30);
+
+            // Sinuous teardrop candle-taper: gently rounded lower belly that tapers smoothly into a slender rolling spire
+            float belly = 1.0 + 0.18 * sin(clamp(h_frac, 0.0, 1.0) * 3.14159) * (1.0 - 0.55 * clamp(h_frac, 0.0, 1.0));
+            float candle_taper = belly * pow(clamp(1.0 - pow(clamp(h_frac, 0.0, 1.25), 1.15) * mix(0.56, 0.86, dist_t), 0.08, 1.0), 0.84);
+            float icon_base_span = half_w * mix(0.76, 0.54, dist_t);
+            float x_rel_center = abs((px + sway_px) - cx);
+            float icon_local_span = max(icon_base_span * candle_taper, 2.0) + 4.0 * candle_taper + 1.4;
+            float arch_u = clamp(x_rel_center / icon_local_span, 0.0, 1.0);
+            float icon_col_mask = pow(cos(arch_u * 1.5707963), mix(1.25, 1.85, dist_t));
+
+            // For wide horizontal pills/bars/docks, inset from rounded ends and taper vertical tongues along the top span
+            float bar_inset_span = max(half_w - min(inst.rect.w * 0.36, 14.0), 4.0) * mix(1.0, 0.82, h_frac * 0.6);
+            float dx_bar = max(x_rel_center - bar_inset_span, 0.0);
+            float bar_end_mask = clamp(1.0 - dx_bar / (is_theme_control_fire ? 5.0 : 9.0), 0.0, 1.0);
+            float bar_clusters = 0.62 + 0.38 * cos((px + sway_px * 0.5 - cx) * 0.14 + sin(t_sec * 0.85 + icon_phase) * 0.7);
+            float bar_col_mask = bar_end_mask * mix(1.0, bar_clusters, clamp(h_frac * 1.2, 0.0, 1.0));
+
+            float col_mask = mix(icon_col_mask, bar_col_mask, wide_shape);
+
+            // 1. Narrow rising warm charcoal/ash smoke plume emerging strictly above the tapered flame spire
+            float smoke_sway = sway_px * 1.15 + sin(t_sec * 0.58 - above_y * 0.026 + icon_phase * 1.7) * min(above_y * 0.12, 7.5) * sway_scale;
+            float smoke_span = mix(max(icon_base_span * mix(0.85, 0.45, clamp(h_frac * 0.75, 0.0, 1.0)), 4.5), bar_inset_span * 0.92, wide_shape);
+            float dx_smoke = max(abs((px + smoke_sway) - cx) - smoke_span, 0.0);
+            float smoke_col = clamp(1.0 - dx_smoke / (is_theme_control_fire ? 6.0 : 12.0), 0.0, 1.0);
+            float smoke_top = (1.0 - smoothstep(-0.04, 0.22, raw_uv.y)) * smoke_col;
+
+            // 2. Vertical-only tall reach (`raw_uv.y` is 0.0 at top edge, 0.5 at mid-side, 1.0 at bottom)
+            float top_face = 1.0 - smoothstep(-0.02, 0.22, raw_uv.y);
+            float upper_side_lick = (1.0 - smoothstep(0.16, 0.68, raw_uv.y)) * (1.0 - top_face);
+            float top_boost = top_face * col_mask;
+            float base_up = is_theme_control_fire
+                ? (0.55 + 0.85 * upper_side_lick + 9.8 * top_boost) * ctrl_reach_mul
+                : (((mat == 2u)
+                    ? (2.2 + 2.2 * upper_side_lick + 70.0 * top_boost)
+                    : (1.8 + 2.0 * upper_side_lick + 68.5 * top_boost)) * reach_mul);
+            float flame_reach = base_up * (0.92 + 0.08 * fire_int_t);
+            float raw_smoke_reach = is_theme_control_fire
+                ? (1.2 + 14.5 * smoke_top) * ctrl_reach_mul
+                : ((4.0 + 94.0 * smoke_top) * reach_mul);
+            float smoke_reach = min(raw_smoke_reach * (0.90 + 0.10 * fire_int_t), is_theme_control_fire ? 26.0 : 112.0);
+
+            // Slow, vertically-oriented noise for the calm ambient glow
+            float fnx = (px - inst.rect.x + sway_px * 0.35) * 0.020 + wind * 0.26 * top_boost + icon_phase * 0.15;
+            float fny = (py - inst.rect.y) * 0.011 + t_sec * 0.46;
+            float broad_turb = sample_turbulence(fnx, fny);
+            float gentle_warp = sample_warped_fire(fnx * 0.68, fny * 0.68);
+            float glow_shape = smoothstep(0.18, 0.84, broad_turb * 0.54 + gentle_warp * 0.46);
+            float glow_reach = flame_reach * (0.72 + 0.24 * glow_shape);
+
+            if (dist < smoke_reach) {
+                float snx = (px - inst.rect.x + smoke_sway * 0.38) * 0.017 + icon_phase * 0.23;
+                float sny = (py - inst.rect.y) * 0.010 + t_sec * 0.32;
+                float smoke_n = smoothstep(
+                    0.16,
+                    0.76,
+                    sample_turbulence(snx, sny) * 0.64 + sample_warped_fire(snx * 0.62 + 1.7, sny * 0.62) * 0.36
+                );
+                float max_s_cap = is_theme_control_fire ? 26.5 : 116.0;
+                float local_smoke_reach = min(smoke_reach * (0.82 + 0.22 * smoke_n), max_s_cap);
+                if (dist < local_smoke_reach) {
+                    float smoke_emerge = smoothstep(0.16, 0.58, dist / max(flame_reach, 1.0)) * (0.15 + 0.85 * smoke_top);
+                    float s_falloff = pow(clamp(1.0 - dist / max(local_smoke_reach, 1e-3), 0.0, 1.0), 1.35);
+                    float top_guard = is_theme_control_fire
+                        ? (1.0 - smoothstep(18.0, 26.5, dist))
+                        : (1.0 - smoothstep(82.0, 116.0, dist));
+                    float smoke_scale = is_theme_control_fire ? 0.50 : 0.88;
+                    float smoke_a = clamp((0.26 + 0.74 * smoke_n) * s_falloff * top_guard * smoke_emerge * smoke_scale * fire_alpha_scale, 0.0, 0.78);
+                    if (smoke_a > 0.005) {
+                        float ember_lit = clamp(1.0 - max(dist - glow_reach * 0.52, 0.0) / max(flame_reach * 0.65, 6.0), 0.0, 1.0);
+                        vec3 ash_rgb = mix(vec3(0.24, 0.22, 0.26), vec3(0.54, 0.52, 0.57), smoke_n);
+                        vec3 ember_tint = eval_complex_fire_palette(0.64, smoke_n, 0.15, 0.18, bright_gain, glow_gain);
+                        vec3 smoke_rgb = mix(ash_rgb, ember_tint, ember_lit * ember_lit * 0.56);
+                        float combined_s = sh_alpha * (1.0 - smoke_a) + smoke_a;
+                        sh_col = mix(sh_col, vec4(smoke_rgb, 1.0), clamp(smoke_a / max(combined_s, 1e-4), 0.0, 1.0));
+                        sh_alpha = clamp(combined_s, 0.0, 1.0);
+                    }
+                }
+            }
+
+            // 3A. Calm overall ambient glow closely hugging the tapered flame spine
+            if (dist < glow_reach) {
+                float glow_falloff = pow(clamp(1.0 - (dist / max(glow_reach, 1e-3)), 0.0, 1.0), 1.55);
+                vec3 glow_rgb = eval_complex_fire_palette(
+                    glow_falloff * (0.44 + 0.36 * glow_shape),
+                    broad_turb,
+                    0.22 * (1.0 - glow_falloff),
+                    0.0,
+                    bright_gain,
+                    glow_gain
+                );
+                float glow_a = clamp(glow_falloff * 0.46 * fire_alpha_scale, 0.0, 0.54);
+                if (glow_a > 0.004) {
+                    float combined_g = sh_alpha * (1.0 - glow_a) + glow_a;
+                    sh_col = mix(sh_col, vec4(glow_rgb, 1.0), clamp(glow_a / max(combined_g, 1e-4), 0.0, 1.0));
+                    sh_alpha = clamp(combined_g, 0.0, 1.0);
+                }
+            }
+
+            // 3B. Crisp-edged, vertically-stretched rolling flame ribbons (`flame_tongue.jpg`) with lively flicker & roll
+            float max_tongue_bound = flame_reach * 1.18;
+            if (dist < max_tongue_bound && flame_reach > 0.35) {
+                float norm_d = clamp(dist / max(flame_reach, 0.6), 0.0, 1.25);
+                float edge_accel = smoothstep(0.02, 0.55, norm_d);
+                float side_damp = 0.25 + 0.75 * top_face;
+                float whip_amp = (is_theme_control_fire ? (0.9 + min(above_y * 0.13, 2.8)) : (2.2 + min(above_y * 0.17, 8.5))) * side_damp;
+                float tip_whip = (
+                    sin(t_sec * 3.80 - (cy - py) * 0.085 + px * 0.052 + icon_phase) * 0.62
+                    + sin(t_sec * 5.70 - (cy - py) * 0.135 - px * 0.037 + icon_phase * 1.9) * 0.38
+                ) * whip_amp * edge_accel;
+
+                // Higher horizontal frequency + lower vertical frequency elongates FBM ridges into vertical candle/wood ribbons
+                float freq_scale = is_theme_control_fire ? 1.45 : 1.0;
+                float tnx1 = (px - inst.rect.x + sway_px * 0.32 + tip_whip * 0.52) * (0.046 * freq_scale) + wind * 0.22 * top_boost + icon_phase * 0.31;
+                float tny1 = (py - inst.rect.y) * (0.021 * freq_scale) + t_sec * 2.10;
+                float n_tongue = sample_warped_fire(tnx1, tny1);
+
+                float tnx2 = (px - inst.rect.x - tip_whip * 0.78) * (0.082 * freq_scale) - icon_phase * 0.47;
+                float tny2 = (py - inst.rect.y) * (0.040 * freq_scale) + t_sec * 3.50;
+                float n_edge = sample_warped_fire(tnx2, tny2);
+
+                float ridge1 = 1.0 - abs(2.0 * n_tongue - 1.0);
+                float ridge2 = 1.0 - abs(2.0 * n_edge - 1.0);
+                float ang = atan(py - cy, px - cx);
+                float u_perim = (px + sway_px * 0.36 - cx) / max(half_w * 0.75, 8.0);
+                float perim_tongues = 0.50
+                    + 0.25 * cos(u_perim * 3.2 + sin(t_sec * 2.20 - above_y * 0.05 + icon_phase) * 1.1)
+                    + 0.15 * cos(u_perim * 7.4 - ang * 4.0 - t_sec * 3.30 + icon_phase * 2.3)
+                    + 0.10 * sin(ang * 8.0 + t_sec * 4.60 - icon_phase * 1.4);
+
+                float raw_tongue = n_tongue * 0.36 + ridge1 * 0.30 + n_edge * 0.14 + perim_tongues * 0.28;
+                float sculpted = pow(clamp((raw_tongue - 0.20) / 0.68, 0.0, 1.0), 1.48);
+                float tongue_reach = flame_reach * (0.12 + 1.02 * sculpted);
+
+                float serr_amp = (is_theme_control_fire ? 0.40 : 0.88) * (0.30 + 0.70 * top_face);
+                float serration_px = ((n_edge - 0.48) * (2.2 + 6.0 * edge_accel) + (ridge2 - 0.5) * 2.0 * edge_accel) * serr_amp;
+                float signed_outer_px = (tongue_reach - dist) + serration_px;
+                if (signed_outer_px > 0.0) {
+                    float aa_span = (is_theme_control_fire ? 1.2 : 1.7) + 0.8 * clamp(norm_d, 0.0, 1.0);
+                    float outer_aa = smoothstep(0.0, aa_span, signed_outer_px);
+
+                    float n_swirl = sample_turbulence(tnx1 * 0.72 + 3.1, tny1 * 0.68 - t_sec * 0.48);
+                    float smoke_veil = smoothstep(0.46, 0.88, sample_turbulence(tnx1 * 1.15 - 1.7, tny1 * 0.92 + 0.9));
+                    float interior_depth = smoothstep(0.0, max(tongue_reach * 0.56, 2.5), signed_outer_px);
+
+                    // Deeper ruby/sienna in the hollow inner folds, warmer vermilion/amber along rolling sheets
+                    float body_heat = clamp(
+                        0.22 + 0.36 * (1.0 - interior_depth * 0.62) + 0.32 * ridge1 + 0.14 * (n_swirl - 0.45),
+                        0.08,
+                        0.98
+                    );
+
+                    // Luminous vertical ribbon highlights + crisp oxygen-lit curling edge crests
+                    float filament_hl = pow(clamp(ridge1 * (0.50 + 0.50 * ridge2), 0.0, 1.0), 2.15) * 0.96;
+                    float crest_glint = exp(-max(signed_outer_px - 1.0, 0.0) * 0.38)
+                        * pow(clamp(0.50 * ridge1 + 0.50 * n_edge, 0.0, 1.0), 1.60)
+                        * (0.46 + 0.48 * clamp(norm_d, 0.0, 1.0));
+                    float highlight = clamp(filament_hl + crest_glint * 0.78, 0.0, 1.0);
+
+                    vec3 flame_rgb = eval_complex_fire_palette(body_heat, n_swirl, smoke_veil, highlight, bright_gain, glow_gain);
+
+                    float fold_density = clamp(0.60 + 0.40 * (0.54 * ridge1 + 0.46 * n_tongue) - 0.18 * smoke_veil, 0.24, 1.0);
+                    float shaped_density = pow(fold_density, mix(0.86, 0.56, fire_int_t));
+                    float tongue_alpha = clamp(
+                        outer_aa * shaped_density * (0.98 - 0.14 * min(norm_d, 1.0)) * 0.98 * fire_alpha_scale,
+                        0.0,
+                        0.96
+                    );
+                    float combined_alpha = sh_alpha * (1.0 - tongue_alpha) + tongue_alpha;
                     if (combined_alpha > 1e-4) {
-                        sh_col = mix(sh_col, flame_c, clamp(corona_alpha / combined_alpha, 0.0, 1.0));
+                        sh_col = mix(sh_col, vec4(flame_rgb, 1.0), clamp(tongue_alpha / combined_alpha, 0.0, 1.0));
                         sh_alpha = clamp(combined_alpha, 0.0, 1.0);
                     }
                 }
             }
-        } else if ((has_prismatic_border || mat == 10u) && dist < 17.0) {
-            float reach = (has_prismatic_border ? 15.5 : 11.5) * (0.72 + 0.28 * glow_gain);
+        } else if ((has_prismatic_border || mat == 10u) && dist < 32.0) {
+            float reach = (has_prismatic_border ? 15.5 : 11.5) * reach_mul * (0.72 + 0.28 * glow_gain);
             if (dist < reach) {
                 float hue = fract(t_sec * 0.085 + uv_x * 0.38 + (inst.rect.x + inst.rect.y) * 0.0012);
-                vec4 glow_c = color_cycling_spectrum(hue);
+                vec4 glow_c = vec4(clamp(color_cycling_spectrum(hue).rgb * other_bright_mul, 0.0, 1.0), 1.0);
                 float falloff = clamp(1.0 - dist / max(reach, 1e-3), 0.0, 1.0);
                 float bloom_a = clamp(falloff * falloff * 0.74 * glow_gain, 0.0, 1.0);
                 float combined = sh_alpha * (1.0 - bloom_a) + bloom_a;
@@ -2002,28 +2546,51 @@ void main() {
                     sh_alpha = clamp(combined, 0.0, 1.0);
                 }
             }
-        } else if (has_candle_border && dist < 24.0) {
+        } else if (has_candle_border && dist < 40.0) {
             float phase = inst.rect.x * 0.041 + inst.rect.y * 0.029;
             float flicker = 0.80 + 0.13 * sin(t_sec * 6.8 + phase) + 0.07 * cos(t_sec * 13.9 + phase * 1.7);
             float top_bias = smoothstep(1.05, -0.25, raw_uv.y);
-            float reach = (9.5 + 11.5 * top_bias) * flicker * (0.72 + 0.28 * glow_gain);
+            float reach = (9.5 + 11.5 * top_bias) * reach_mul * flicker * (0.72 + 0.28 * glow_gain);
             if (dist < reach) {
                 float falloff = clamp(1.0 - dist / max(reach, 1.0), 0.0, 1.0);
-                vec3 candle_rgb = mix(vec3(0.95, 0.45, 0.08), vec3(1.00, 0.86, 0.46), falloff);
+                vec3 candle_rgb = clamp(mix(vec3(0.95, 0.45, 0.08), vec3(1.00, 0.86, 0.46), falloff) * other_bright_mul, 0.0, 1.0);
                 float ca = clamp(falloff * falloff * 0.74 * flicker * glow_gain, 0.0, 1.0);
                 float combined = sh_alpha * (1.0 - ca) + ca;
                 sh_col = mix(sh_col, vec4(candle_rgb, 1.0), clamp(ca / max(combined, 1e-4), 0.0, 1.0));
                 sh_alpha = clamp(combined, 0.0, 1.0);
             }
-        } else if (has_frost_border && dist < 19.0) {
-            float reach = 17.5 * (0.72 + 0.28 * glow_gain);
+        } else if (has_frost_border && dist < 48.0) {
+            // Calibrated so middle settings (~45-50% distance & intensity) sit at the previous max
+            // (~18px reach, ~1.0x intensity), while higher settings reach up to ~43px in organic icy rime plumes.
+            float frost_int = glow_gain * 2.25;
+            float hi_int = clamp((frost_int - 1.0) / 1.25, 0.0, 1.0);
+            float hi_dist = clamp((dist_gain - 0.50) * 2.0, 0.0, 1.0);
+            float base_reach = (dist_gain <= 0.50)
+                ? mix(6.0, 18.0, clamp(dist_gain * 2.0, 0.0, 1.0))
+                : mix(18.0, 40.5, hi_dist);
+            float fbm_ice = sample_turbulence(px * 0.045 + t_sec * 0.06, py * 0.045 - t_sec * 0.05);
+            float fbm_rime = sample_turbulence(px * 0.105 - t_sec * 0.04, py * 0.105 + t_sec * 0.035);
+            float plume_mod = clamp(0.82 + 0.30 * fbm_ice + 0.12 * (fbm_rime - 0.5), 0.78, 1.15);
+            float reach = min(base_reach * mix(1.0, plume_mod, hi_dist), 47.0);
             if (dist < reach) {
-                float shimmer = 0.75 + 0.25 * sin(t_sec * 2.1 + px * 0.11 + py * 0.09);
-                float fbm_ice = sample_turbulence(px * 0.05 + t_sec * 0.08, py * 0.05 - t_sec * 0.06);
+                float shimmer = 0.78 + 0.22 * sin(t_sec * 1.85 + px * 0.10 + py * 0.085);
                 float falloff = clamp(1.0 - dist / max(reach, 1e-3), 0.0, 1.0);
-                float ice_a = clamp(falloff * falloff * (0.38 + 0.45 * fbm_ice) * shimmer * glow_gain, 0.0, 0.84);
-                if (ice_a > 0.008) {
-                    vec4 ice_c = vec4(0.76, 0.94, 1.00, 1.0);
+                float tip_taper = smoothstep(0.0, 0.12, falloff);
+                float shaped_falloff = pow(falloff, mix(1.68, 0.98, hi_int)) * tip_taper;
+                float crystal_facets = smoothstep(0.45, 0.82, fbm_rime) * hi_int * 0.38;
+                float ice_a = clamp(
+                    shaped_falloff * ((0.42 + 0.48 * fbm_ice) * shimmer * frost_int + crystal_facets),
+                    0.0,
+                    mix(0.84, 0.97, hi_int)
+                );
+                if (ice_a > 0.006) {
+                    vec3 classic_ice = vec3(0.76, 0.94, 1.00);
+                    vec3 glacial_ice = mix(
+                        vec3(0.36, 0.78, 0.99),
+                        vec3(0.97, 0.99, 1.00),
+                        clamp(falloff * 0.56 + fbm_rime * 0.54, 0.0, 1.0)
+                    );
+                    vec4 ice_c = vec4(clamp(mix(classic_ice, glacial_ice, hi_int * 0.88) * other_bright_mul, 0.0, 1.0), 1.0);
                     float combined = sh_alpha * (1.0 - ice_a) + ice_a;
                     sh_col = mix(sh_col, ice_c, clamp(ice_a / max(combined, 1e-4), 0.0, 1.0));
                     sh_alpha = clamp(combined, 0.0, 1.0);
@@ -2056,37 +2623,37 @@ void main() {
             eff_a
         );
     } else if (mat == 2u) {
-        // ProceduralFire
-        float wind = clamp((px - pc.pointer.x) * 0.004, -0.3, 0.3);
-        float nx = (px - inst.rect.x) * 0.038 + wind * (1.0 - uv_y);
-        float ny = (py - inst.rect.y) * 0.048 + t_sec * 1.55;
-        float fbm = sample_warped_fire(nx, ny);
+        // ProceduralFire: deep crimson/garnet hearth billows with complex folds, slender highlights, and warm dark smoke above
+        float wind = clamp((px - pc.pointer.x) * 0.0012, -0.14, 0.14);
+        float nx = (px - inst.rect.x) * 0.014 + wind * (1.0 - uv_y);
+        float ny = (py - inst.rect.y) * 0.016 + t_sec * 0.42;
+        float turb = sample_turbulence(nx, ny);
+        float warp = sample_warped_fire(nx * 0.68, ny * 0.68);
+        float fbm = smoothstep(0.16, 0.86, turb * 0.58 + warp * 0.42);
+        float ridge = 1.0 - abs(2.0 * warp - 1.0);
 
-        float rim_t = clamp(1.0 - clamp(-dist * (1.0 / 16.0), 0.0, 1.0), 0.0, 1.0);
+        float rim_t = clamp(1.0 - clamp(-dist * (1.0 / 22.0), 0.0, 1.0), 0.0, 1.0);
         float rim_factor = rim_t * rim_t;
-        float hearth_factor = 0.46 + 0.54 * uv_y;
-        float temp = clamp(hearth_factor * (0.38 + fbm * 0.92) + rim_factor * 0.38, 0.0, 1.0);
-        vec4 fire_col = blackbody_fire_color(temp);
+        float hearth_factor = 0.28 + 0.72 * uv_y;
+        float body_heat = clamp(hearth_factor * (0.30 + fbm * 0.62) + rim_factor * 0.26, 0.0, 0.94);
+        float smoke_n = sample_turbulence(nx * 0.85 + 2.1, ny * 0.75 - t_sec * 0.10);
+        float hl = pow(clamp(ridge * fbm, 0.0, 1.0), 2.3) * hearth_factor;
+        vec4 fire_col = vec4(eval_complex_fire_palette(body_heat, turb, smoke_n * (1.0 - uv_y) * 0.6, hl, bright_gain, glow_gain), 1.0);
 
-        int spark_cell_x = int(floor((px + wind * 18.0) * 0.18));
-        float spark_y_coord = py * 0.18 + t_sec * 4.5;
-        int spark_cell_y = int(floor(spark_y_coord));
-        float spark_seed = hash21(spark_cell_x, spark_cell_y);
-        float spark_intensity = 0.0;
-        if (spark_seed > 0.965) {
-            float fy = spark_y_coord - float(spark_cell_y);
-            spark_intensity = clamp((1.0 - abs(fy - 0.5) * 2.0) * (1.0 - uv_y * 0.3), 0.0, 1.0);
+        float upper_smoke = smoothstep(0.72, 0.06, uv_y) * (0.45 + 0.55 * smoke_n);
+        vec4 smoke_base = vec4(mix(vec3(0.11, 0.08, 0.10), vec3(0.27, 0.24, 0.28), smoke_n), 1.0);
+        float ember_blend = clamp(body_heat * (1.0 - upper_smoke * 0.48) * 0.92, 0.14, 0.92);
+        vec4 fire_fill = mix(smoke_base, fire_col, ember_blend);
+        if (border_fx == 1u) {
+            // Modifier.fireBorder on glass cards: subtle deep-crimson ember glass tint near edges
+            float edge_mix = clamp(0.20 + 0.56 * rim_factor, 0.0, 0.82);
+            vec4 card_glass = mix(fill, fire_fill, edge_mix * fire_alpha_scale);
+            card_glass.a = clamp(max(fill.a, rim_factor * 0.68 * fire_alpha_scale), 0.06, 0.88);
+            fill = card_glass;
+        } else {
+            fire_fill.a = clamp(fill.a, 0.62, 0.85);
+            fill = fire_fill;
         }
-
-        vec4 charcoal_base = vec4(0.11, 0.04, 0.05, clamp(fill.a, 0.58, 0.86));
-        float ember_blend = clamp(temp * 0.90, 0.18, 0.94);
-        vec4 fire_fill = mix(
-            mix(charcoal_base, fire_col, ember_blend),
-            vec4(1.0, 0.95, 0.78, 1.0),
-            spark_intensity * 0.85
-        );
-        fire_fill.a = clamp(fill.a, 0.62, 0.85);
-        fill = fire_fill;
     } else if (mat == 3u) {
         // WaterRipple (panoramic uv-anchored ocean caustics + pointer-reactive concentric ripple)
         float caustic_a = sin(uv_x * 16.0 + t_sec * 1.15 + cos(uv_y * 9.0 - t_sec * 0.85) * 1.4);
@@ -2326,7 +2893,12 @@ void main() {
     }
 
     // 5. Interior rim & border stroke for GentleSmokeBorder, FireBorder, PulsingFieryBorder, Prismatic, Candlelight, or Frost
-    float rim_pad = 1.6 + 2.4 * glow_gain;
+    float frost_rim_pad = (dist_gain <= 0.50)
+        ? mix(1.6, 4.0, clamp(dist_gain * 2.0, 0.0, 1.0))
+        : mix(4.0, 10.0, clamp((dist_gain - 0.50) * 2.0, 0.0, 1.0));
+    float rim_pad = has_frost_border
+        ? frost_rim_pad
+        : (is_theme_control_fire ? ((0.75 + 1.10 * glow_gain) * ctrl_reach_mul) : ((1.6 + 2.4 * glow_gain) * reach_mul));
     if (border_w > 0.0 && dist > -border_w - rim_pad) {
         if (has_smoke_border) {
             float sway = sin(t_sec * 0.45 + uv_y * 2.0 + inst.rect.x * 0.03) * 0.30;
@@ -2342,16 +2914,21 @@ void main() {
             fill = mix(fill, smoke_c, blend_k);
             fill.a = max(prev_a, rim_t * 0.82 * glow_gain);
         } else if (has_fire_border && mat != 2u) {
-            float wind = clamp((px - pc.pointer.x) * 0.004, -0.3, 0.3);
-            float nx = (px - inst.rect.x) * 0.045 + wind * (1.0 - uv_y);
-            float ny = (py - inst.rect.y) * 0.06 + t_sec * 1.65;
-            float fbm = sample_warped_fire(nx, ny);
+            float wind = clamp((px - pc.pointer.x) * 0.0012, -0.12, 0.12);
+            float nx = (px - inst.rect.x) * 0.018 + wind * (1.0 - uv_y);
+            float ny = (py - inst.rect.y) * 0.021 + t_sec * 0.52;
+            float turb = sample_turbulence(nx, ny);
+            float warp = sample_warped_fire(nx * 0.72, ny * 0.72);
+            float ridge = 1.0 - abs(2.0 * warp - 1.0);
             float rim_t = clamp(1.0 - clamp((-dist) / (border_w + rim_pad), 0.0, 1.0), 0.0, 1.0);
-            float temp = clamp(rim_t * (0.48 + fbm * 0.85), 0.0, 1.0);
-            vec4 fire_col = blackbody_fire_color(temp);
+            float top_rim_bias = 1.0 - smoothstep(0.0, 0.55, uv_y);
+            float heat = clamp(rim_t * (0.26 + 0.24 * top_rim_bias + 0.42 * turb), 0.0, 0.95);
+            float hl = pow(clamp(rim_t * ridge, 0.0, 1.0), 2.3) * (0.28 + 0.52 * top_rim_bias);
+            vec4 fire_col = vec4(eval_complex_fire_palette(heat, turb, 0.18 * (1.0 - rim_t), hl, bright_gain, glow_gain), 1.0);
             float prev_a = fill.a;
-            fill = mix(fill, fire_col, clamp(rim_t * 0.72 * glow_gain, 0.0, 0.90));
-            fill.a = max(prev_a, rim_t * 0.88 * glow_gain);
+            float rim_gain = fire_alpha_scale;
+            fill = mix(fill, fire_col, clamp(rim_t * (is_theme_control_fire ? 0.52 : 0.68) * rim_gain, 0.0, 0.88));
+            fill.a = max(prev_a, rim_t * (is_theme_control_fire ? 0.72 : 0.86) * rim_gain);
         } else if (has_prismatic_border) {
             float rim_t = clamp(1.0 - clamp((-dist) / (border_w + rim_pad), 0.0, 1.0), 0.0, 1.0);
             float hue = fract(t_sec * 0.085 + uv_x * 0.38 + (inst.rect.x + inst.rect.y) * 0.0012);
@@ -2365,16 +2942,23 @@ void main() {
             float flicker = 0.82 + 0.12 * sin(t_sec * 6.8 + phase) + 0.06 * cos(t_sec * 13.9 + phase);
             vec4 candle_c = vec4(1.00, 0.78, 0.34, 1.0);
             float prev_a = fill.a;
-            fill = mix(fill, candle_c, clamp(rim_t * rim_t * 0.56 * flicker * glow_gain, 0.0, 0.85));
+            fill = mix(fill, candle_c, clamp(rim_t * rim_t * 0.56 * flicker * glow_gain, 0.0, 1.0));
             fill.a = max(prev_a, rim_t * 0.82 * glow_gain);
         } else if (has_frost_border) {
+            float frost_int = glow_gain * 2.0;
+            float hi_int = clamp(frost_int - 1.0, 0.0, 1.0);
             float rim_t = clamp(1.0 - clamp((-dist) / (border_w + rim_pad), 0.0, 1.0), 0.0, 1.0);
-            vec4 ice_c = vec4(0.84, 0.96, 1.00, 1.0);
+            float rime_n = sample_turbulence(px * 0.095 + 1.3, py * 0.095 + 0.7);
+            float rim_curve = pow(rim_t, mix(2.0, 1.18, hi_int));
+            float rime_tex = mix(1.0, 0.70 + 0.55 * rime_n, hi_int);
+            vec3 classic_rim = vec3(0.84, 0.96, 1.00);
+            vec3 glacial_rim = mix(vec3(0.50, 0.85, 1.00), vec3(0.97, 0.99, 1.00), rime_n);
+            vec4 ice_c = vec4(mix(classic_rim, glacial_rim, hi_int * 0.82), 1.0);
             float prev_a = fill.a;
-            fill = mix(fill, ice_c, clamp(rim_t * rim_t * 0.55 * glow_gain, 0.0, 0.85));
-            fill.a = max(prev_a, rim_t * 0.82 * glow_gain);
-        } else if (has_pulsing_fiery_border && dist > -border_w - 3.0) {
-            float rim_t = clamp(1.0 - clamp((-dist) / (border_w + 3.0), 0.0, 1.0), 0.0, 1.0);
+            fill = mix(fill, ice_c, clamp(rim_curve * 0.55 * frost_int * rime_tex, 0.0, mix(0.85, 0.94, hi_int)));
+            fill.a = max(prev_a, clamp(rim_t * 0.82 * frost_int, 0.0, 0.98));
+        } else if (has_pulsing_fiery_border && dist > -border_w - 3.0 * ctrl_reach_mul) {
+            float rim_t = clamp(1.0 - clamp((-dist) / (border_w + 3.0 * ctrl_reach_mul), 0.0, 1.0), 0.0, 1.0);
             vec3 fiery_rgb = evaluate_pulsing_rotating_fiery_border(uv_x, uv_y, t_sec);
             float prev_a = fill.a;
             fill = mix(fill, vec4(fiery_rgb, 1.0), clamp(rim_t * rim_t * 0.52 * glow_gain, 0.0, 0.82));
@@ -2392,9 +2976,12 @@ void main() {
             bc = mix(vec4(0.76, 0.86, 0.98, 0.84), vec4(0.96, 0.99, 1.0, 0.94), wisp_t);
             bc.a *= stroke_scale;
         } else if (has_fire_border) {
-            float rim_noise = sample_warped_fire(px * 0.05, py * 0.05 + t_sec * 1.8);
-            bc = blackbody_fire_color(clamp(0.55 + rim_noise * 0.45, 0.0, 1.0));
-            bc.a *= stroke_scale;
+            float rim_noise = sample_turbulence(px * 0.022, py * 0.022 + t_sec * 0.55);
+            float rim_warp = sample_warped_fire(px * 0.030, py * 0.030 + t_sec * 0.85);
+            float top_rim_bias = 1.0 - smoothstep(0.0, 0.55, uv_y);
+            float rim_hl = pow(clamp(1.0 - abs(2.0 * rim_warp - 1.0), 0.0, 1.0), 2.4) * (0.26 + 0.56 * top_rim_bias);
+            bc = vec4(eval_complex_fire_palette(0.32 + 0.28 * top_rim_bias + 0.32 * rim_noise, rim_noise, 0.14 * (1.0 - top_rim_bias), rim_hl, bright_gain, glow_gain), 1.0);
+            bc.a *= fire_alpha_scale * (0.62 + 0.38 * top_rim_bias);
         } else if (has_prismatic_border) {
             float hue = fract(t_sec * 0.085 + uv_x * 0.38 + (inst.rect.x + inst.rect.y) * 0.0012);
             bc = vec4(color_cycling_spectrum(hue).rgb, 0.94 * stroke_scale);
@@ -2403,8 +2990,9 @@ void main() {
             float flicker = 0.82 + 0.18 * sin(t_sec * 6.8 + phase);
             bc = vec4(1.00, clamp(0.72 + 0.18 * flicker, 0.0, 1.0), 0.34, 0.92 * stroke_scale);
         } else if (has_frost_border) {
-            float sparkle = 0.80 + 0.20 * sin(t_sec * 2.6 + px * 0.15 + py * 0.12);
-            bc = vec4(0.82 * sparkle + 0.18, 0.96, 1.00, 0.92 * stroke_scale);
+            float frost_stroke = clamp(0.24 + 0.76 * (glow_gain * 2.0), 0.16, 1.0);
+            float sparkle = 0.80 + 0.20 * sin(t_sec * 2.1 + px * 0.12 + py * 0.10);
+            bc = vec4(0.80 * sparkle + 0.20, 0.96, 1.00, 0.95 * frost_stroke);
         } else if (has_pulsing_fiery_border) {
             vec3 fiery_rgb = evaluate_pulsing_rotating_fiery_border(uv_x, uv_y, t_sec);
             bc = vec4(fiery_rgb, clamp(max(inst.border_color.a, 0.35), 0.20, 0.96) * stroke_scale);
@@ -2415,7 +3003,17 @@ void main() {
     }
 
     float edge_aa = clamp(0.5 - dist, 0.0, 1.0);
-    float total_alpha = clamp(edge_aa * fill.a, 0.0, 1.0);
+    float ext_seam_a = 0.0;
+    if (has_frost_border) {
+        ext_seam_a = clamp(0.72 * glow_gain * 2.25, 0.0, 0.94);
+    } else if (has_fire_border) {
+        ext_seam_a = clamp(0.84 * fire_alpha_scale, 0.0, 0.94);
+    } else if (has_smoke_border || mat == 7u) {
+        ext_seam_a = clamp(0.38 * glow_gain, 0.0, 0.72);
+    } else if (has_candle_border || has_prismatic_border || mat == 10u) {
+        ext_seam_a = clamp(0.62 * glow_gain, 0.0, 0.84);
+    }
+    float total_alpha = clamp(mix(ext_seam_a, fill.a, edge_aa), 0.0, 1.0);
     if (total_alpha <= 0.002) {
         discard;
     }

@@ -650,10 +650,10 @@ open class IguanodonModifier(
             clip = this.clip || other.clip,
             alpha = this.alpha * other.alpha,
             shaderId = if (other.shaderId != 0.toByte()) other.shaderId else this.shaderId,
-            shaderP0 = if (other.shaderId != 0.toByte()) other.shaderP0 else this.shaderP0,
-            shaderP1 = if (other.shaderId != 0.toByte()) other.shaderP1 else this.shaderP1,
-            shaderP2 = if (other.shaderId != 0.toByte()) other.shaderP2 else this.shaderP2,
-            shaderP3 = if (other.shaderId != 0.toByte()) other.shaderP3 else this.shaderP3,
+            shaderP0 = if (other.shaderId != 0.toByte()) other.shaderP0 else if (other.shaderP0 != 0f) other.shaderP0 else this.shaderP0,
+            shaderP1 = if (other.shaderId != 0.toByte()) other.shaderP1 else if (other.shaderP1 != 0f) other.shaderP1 else this.shaderP1,
+            shaderP2 = if (other.shaderId != 0.toByte()) other.shaderP2 else if (other.shaderP2 != 0f) other.shaderP2 else this.shaderP2,
+            shaderP3 = if (other.shaderId != 0.toByte()) other.shaderP3 else if (other.shaderP3 != 0f) other.shaderP3 else this.shaderP3,
             scrollState = other.scrollState ?: this.scrollState,
             scrollAxis = if (other.scrollState != null) other.scrollAxis else this.scrollAxis,
             scrollOffsetPx = if (other.scrollState != null) other.scrollOffsetPx else this.scrollOffsetPx,
@@ -919,15 +919,23 @@ fun Modifier.gentleSmoke(
     shaderP1 = driftSpeed,
 )
 
+private fun packBorderDistAndBright(distance: Float, brightness: Float): Float {
+    val dQuant = (distance.coerceIn(0.08f, 1.15f) * 1000f).roundToInt()
+    val bQuant = (brightness.coerceIn(0.08f, 1.05f) * 1000f).roundToInt()
+    return -(10.0f + dQuant.toFloat() * 2000.0f + bQuant.toFloat())
+}
+
 fun Modifier.gentleSmokeBorder(
     borderWidthDp: Float = 2.0f,
     plumeReachPx: Float = 28.0f,
     driftSpeed: Float = 0.28f,
+    distance: Float = 0.50f,
+    brightness: Float = 0.50f,
 ): Modifier = copyWith(
     borderW = maxOf(borderW, borderWidthDp),
     shaderId = IguanodonShaderMaterialId.GentleSmoke.id.toByte(),
     shaderP0 = borderWidthDp,
-    shaderP1 = plumeReachPx,
+    shaderP1 = packBorderDistAndBright(distance, brightness),
     shaderP2 = driftSpeed,
     shaderP3 = 2f,
 )
@@ -936,13 +944,27 @@ fun Modifier.fireBorder(
     borderWidthDp: Float = 1.5f,
     coronaReachPx: Float = 11.5f,
     intensity: Float = 0.90f,
+    distance: Float = 0.50f,
+    brightness: Float = 0.50f,
 ): Modifier = copyWith(
     borderW = maxOf(borderW, borderWidthDp),
     shaderId = IguanodonShaderMaterialId.ProceduralFire.id.toByte(),
     shaderP0 = borderWidthDp,
-    shaderP1 = coronaReachPx,
+    shaderP1 = packBorderDistAndBright(distance, brightness),
     shaderP2 = intensity,
     shaderP3 = 1f,
+)
+
+/**
+ * Sets the exterior & interior border-effect reach multiplier (`distance` in `0.08f..1.15f`)
+ * and thermal/luminance `brightness` (`0.08f..1.05f`, where `0.50f` is the midpoint) on any
+ * bordered surface or Iguanodon-theme control.
+ */
+fun Modifier.borderEffectDistance(
+    distance: Float,
+    brightness: Float = 0.50f,
+): Modifier = copyWith(
+    shaderP1 = packBorderDistAndBright(distance, brightness),
 )
 
 fun Modifier.pulsingLights(
@@ -979,10 +1001,12 @@ fun Modifier.subtleReflection(
 fun Modifier.colorCyclingGlowbar(
     cycleSpeedHz: Float = 0.065f,
     bloomRadiusPx: Float = 10.0f,
+    distance: Float = 0.50f,
+    brightness: Float = 0.50f,
 ): Modifier = copyWith(
     shaderId = IguanodonShaderMaterialId.ColorCyclingGlowbar.id.toByte(),
     shaderP0 = cycleSpeedHz,
-    shaderP1 = bloomRadiusPx,
+    shaderP1 = packBorderDistAndBright(distance, brightness),
 )
 
 fun Modifier.flowingGradient(
@@ -1099,6 +1123,12 @@ fun Modifier.globalCandlelightShader(
     shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
 )
 
+internal fun packMonarchFlockMetadata(flockSeed: Int, paused: Boolean): Int {
+    val magic = 0xA200_0000.toInt()
+    val pauseBit = if (paused) 0x4000_0000 else 0
+    return magic or pauseBit or (flockSeed and 0x00FF_FFFF)
+}
+
 /**
  * Full-screen **Global Monarch Butterflies** overlay (`ShaderMaterialId::GlobalMonarchButterflies = 22`):
  * depth-layered monarchs flutter in from any screen edge (mostly from the left) and leave mostly
@@ -1125,6 +1155,32 @@ fun Modifier.globalMonarchButterfliesShader(
     shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
 )
 
+/**
+ * Per-screen **Monarch Butterflies** flock overlay (`ShaderMaterialId::GlobalMonarchButterflies = 22`):
+ * scopes an independent butterfly population (`flockSeed`, e.g. `pageIndex + 1`) to a specific Home
+ * Screen page so butterflies move, slide, and 3D-rotate with their own screen and only perch on
+ * icons belonging to that screen.
+ *
+ * When `paused = true` (e.g. while 1 screen off-screen), the engine freezes this flock's simulation
+ * clock at zero GPU/CPU pose cost and resumes in place when swiped back; unmounting the node when
+ * `>= 2` screens away lazy-evicts its simulation clock until the user comes back within `< 2` screens.
+ */
+fun Modifier.globalMonarchButterfliesShader(
+    intensity: Float = 0.80f,
+    density: Float = 0.50f,
+    variation: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier = copyWith(
+    borderRgba = packMonarchFlockMetadata(flockSeed, paused),
+    shaderId = IguanodonShaderMaterialId.GlobalMonarchButterflies.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = variation.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
 fun Modifier.polygonShape(
     sides: Float,
 ): Modifier = if (sides >= 5.5f) copyWith(shaderP2 = sides.coerceIn(5.5f, 24.0f)) else this
@@ -1133,12 +1189,18 @@ fun Modifier.iconBorderEffect(
     borderEffectCode: Int,
     borderWidthDp: Float = 1.2f,
     glowIntensity: Float = 0.75f,
+    effectDistance: Float = 0.50f,
+    effectBrightness: Float = 0.50f,
 ): Modifier = if (borderEffectCode in 1..6) {
     val g = glowIntensity.coerceIn(0.08f, 1.0f)
+    val d = effectDistance.coerceIn(0.08f, 1.0f)
+    val b = effectBrightness.coerceIn(0.08f, 1.0f)
+    val bwGain = if (borderEffectCode == 6) (g * 1.65f).coerceIn(0.16f, 1.65f) else g
     val baseBorderCol = if (borderRgba != 0) Color(borderRgba) else Color.White
     copyWith(
-        borderW = maxOf(borderW, borderWidthDp) * (0.48f + 0.52f * g),
+        borderW = maxOf(borderW, borderWidthDp) * (0.48f + 0.52f * bwGain),
         borderRgba = baseBorderCol.copy(alpha = g).toArgb(),
+        shaderP0 = packBorderDistAndBright(d, b),
         shaderP3 = borderEffectCode.toFloat(),
     )
 } else {
@@ -1968,14 +2030,24 @@ fun RgbaImage(
     borderEffectCode: Int = 0,
     modifier: Modifier = Modifier,
     glowIntensity: Float = 0.75f,
+    effectDistance: Float = 0.50f,
+    effectBrightness: Float = 0.50f,
 ) {
     val session = LocalIguanodonSession.current
     val nodeId = remember { session?.allocateNodeId() ?: 0L }
     val effBorderCode = if (borderEffectCode in 1..6) borderEffectCode.toFloat() else modifier.shaderP3
     val clampedGlow = glowIntensity.coerceIn(0.08f, 1.15f)
+    val clampedDist = effectDistance.coerceIn(0.08f, 1.15f)
+    val clampedBright = effectBrightness.coerceIn(0.08f, 1.05f)
+    val bwGain = if (effBorderCode.roundToInt() == 6) (clampedGlow * 1.65f).coerceIn(0.16f, 1.65f) else clampedGlow
     val effMod = modifier.copyWith(
         cornerRadiusDp = if (modifier.cornerRadiusDp > 0f) modifier.cornerRadiusDp else cornerRadius.value,
-        borderW = if (effBorderCode >= 0.5f) maxOf(modifier.borderW, 1.15f * (0.48f + 0.56f * clampedGlow)) else modifier.borderW,
+        borderW = if (effBorderCode >= 0.5f) maxOf(modifier.borderW, 1.15f * (0.48f + 0.56f * bwGain)) else modifier.borderW,
+        borderRgba = if (effBorderCode >= 0.5f && modifier.bgRgba == 0) {
+            Color(red = 0.25f, green = clampedBright.coerceIn(0.08f, 1.0f), blue = 0.75f, alpha = clampedDist.coerceIn(0.08f, 1.0f)).toArgb()
+        } else {
+            modifier.borderRgba
+        },
         shaderId = IguanodonShaderMaterialId.IconAtlas.id.toByte(),
         shaderP0 = sheenIntensity.coerceIn(0f, 1f),
         shaderP1 = shapeExponentP.coerceIn(1.0f, 24.0f),

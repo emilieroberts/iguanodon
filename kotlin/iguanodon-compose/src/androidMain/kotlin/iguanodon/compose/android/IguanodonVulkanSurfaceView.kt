@@ -95,6 +95,11 @@ class IguanodonVulkanSurfaceView(
     private var needsImmediateFrame = true
     private var appliedSurfaceW = 0
     private var appliedSurfaceH = 0
+    private var appliedHolderFormat = if (translucentSurface) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE
+    private var attachedSurface: android.view.Surface? = null
+    private var attachedSurfaceW = 0
+    private var attachedSurfaceH = 0
+    private var attachedTranslucent = translucentSurface
     private var longPressTriggeredOnCurrentTouch = false
     private var touchDraggingOrIntercepted = false
     private var touchDownLogicalX = 0f
@@ -276,12 +281,17 @@ class IguanodonVulkanSurfaceView(
      * Toggles translucent wallpaper show-through (`PixelFormat.TRANSLUCENT` + Vulkan `Color::TRANSPARENT` clear).
      */
     fun setTranslucentBackdrop(translucent: Boolean) {
+        val desiredFormat = if (translucent) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE
+        val polarityChanged = (isTranslucentBackdrop != translucent)
         isTranslucentBackdrop = translucent
         setBackgroundColor(Color.TRANSPARENT)
-        backingSurfaceView.holder.setFormat(
-            if (translucent) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE,
-        )
         session.setTransparentBackdrop(translucent)
+        if (appliedHolderFormat != desiredFormat) {
+            appliedHolderFormat = desiredFormat
+            backingSurfaceView.holder.setFormat(desiredFormat)
+        } else if (polarityChanged && running && attachedSurface != null) {
+            attachSurfaceIfNeeded(attachedSurface)
+        }
         boostInteractive(250L)
     }
 
@@ -512,23 +522,41 @@ class IguanodonVulkanSurfaceView(
         }
     }
 
+    private fun attachSurfaceIfNeeded(surface: android.view.Surface?) {
+        if (surface == null || !surface.isValid) return
+        val w = session.viewportWidth
+        val h = session.viewportHeight
+        if (surface === attachedSurface &&
+            w == attachedSurfaceW &&
+            h == attachedSurfaceH &&
+            isTranslucentBackdrop == attachedTranslucent &&
+            session.hasVulkanSwapchain
+        ) {
+            return
+        }
+        session.attachAndroidSurface(surface, w, h)
+        attachedSurface = surface
+        attachedSurfaceW = w
+        attachedSurfaceH = h
+        attachedTranslucent = isTranslucentBackdrop
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         running = true
         lastFrameNanos = monoNanos()
         if (isTranslucentBackdrop) {
-            holder.setFormat(PixelFormat.TRANSLUCENT)
             session.setTransparentBackdrop(true)
+            if (appliedHolderFormat != PixelFormat.TRANSLUCENT) {
+                appliedHolderFormat = PixelFormat.TRANSLUCENT
+                holder.setFormat(PixelFormat.TRANSLUCENT)
+            }
         }
         val viewW = this.width.takeIf { it > 0 } ?: holder.surfaceFrame.width()
         val viewH = this.height.takeIf { it > 0 } ?: holder.surfaceFrame.height()
         if (viewW > 0 && viewH > 0) {
             updateViewportAndBuffers(viewW, viewH)
         }
-        session.attachAndroidSurface(
-            holder.surface,
-            session.viewportWidth,
-            session.viewportHeight,
-        )
+        attachSurfaceIfNeeded(holder.surface)
         requestApplyInsets()
         syncSystemBarIconPolarity(darkTheme = (session.currentThemeMode == IguanodonThemeMode.Dark))
         if (!powerSuspended) {
@@ -541,11 +569,7 @@ class IguanodonVulkanSurfaceView(
         val viewW = this.width.takeIf { it > 0 } ?: width
         val viewH = this.height.takeIf { it > 0 } ?: height
         updateViewportAndBuffers(viewW, viewH)
-        session.attachAndroidSurface(
-            holder.surface,
-            session.viewportWidth,
-            session.viewportHeight,
-        )
+        attachSurfaceIfNeeded(holder.surface)
         if (!powerSuspended) {
             boostInteractive(250L)
         }
@@ -560,6 +584,9 @@ class IguanodonVulkanSurfaceView(
         frameCallbackPosted = false
         Choreographer.getInstance().removeFrameCallback(this)
         session.onPointerCancel()
+        attachedSurface = null
+        attachedSurfaceW = 0
+        attachedSurfaceH = 0
         session.attachAndroidSurface(null, 0, 0)
     }
 

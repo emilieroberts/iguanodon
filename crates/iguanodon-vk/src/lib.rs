@@ -48,6 +48,7 @@ type VkDescriptorSetLayout = u64;
 type VkDescriptorPool = u64;
 type VkDescriptorSet = u64;
 type VkPipelineLayout = u64;
+type VkPipelineCache = u64;
 type VkRenderPass = u64;
 type VkPipeline = u64;
 type VkFramebuffer = u64;
@@ -75,6 +76,7 @@ const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
 const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
 const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 19;
 const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO: u32 = 20;
@@ -605,6 +607,15 @@ pub struct GpuQuadVertex {
 }
 
 #[repr(C)]
+struct VkPipelineCacheCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    initial_data_size: usize,
+    p_initial_data: *const c_void,
+}
+
+#[repr(C)]
 struct VkPipelineVertexInputStateCreateInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -1022,6 +1033,9 @@ struct VulkanFnTable {
     vkQueuePresentKHR: Option<unsafe extern "C" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult>,
     vkCreateXlibSurfaceKHR: Option<unsafe extern "C" fn(VkInstance, *const VkXlibSurfaceCreateInfoKHR, *const c_void, *mut VkSurfaceKHR) -> VkResult>,
     vkCreateAndroidSurfaceKHR: Option<unsafe extern "C" fn(VkInstance, *const VkAndroidSurfaceCreateInfoKHR, *const c_void, *mut VkSurfaceKHR) -> VkResult>,
+    vkCreatePipelineCache: Option<unsafe extern "C" fn(VkDevice, *const VkPipelineCacheCreateInfo, *const c_void, *mut VkPipelineCache) -> VkResult>,
+    vkDestroyPipelineCache: Option<unsafe extern "C" fn(VkDevice, VkPipelineCache, *const c_void)>,
+    vkGetPipelineCacheData: Option<unsafe extern "C" fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> VkResult>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1139,6 +1153,9 @@ impl VulkanFnTable {
             vkQueuePresentKHR: opt_sym!("vkQueuePresentKHR"),
             vkCreateXlibSurfaceKHR: opt_sym!("vkCreateXlibSurfaceKHR"),
             vkCreateAndroidSurfaceKHR: opt_sym!("vkCreateAndroidSurfaceKHR"),
+            vkCreatePipelineCache: opt_sym!("vkCreatePipelineCache"),
+            vkDestroyPipelineCache: opt_sym!("vkDestroyPipelineCache"),
+            vkGetPipelineCacheData: opt_sym!("vkGetPipelineCacheData"),
         })
     }
 }
@@ -1241,6 +1258,8 @@ pub struct VulkanRenderer {
     descriptor_pool: VkDescriptorPool,
     descriptor_set: VkDescriptorSet,
     pipeline_layout: VkPipelineLayout,
+    pipeline_cache: VkPipelineCache,
+    pipeline_cache_hash: u64,
     showcase_gpu_tex: GpuAllocatedTexture,
     glyph_atlas_gpu_tex: GpuAllocatedTexture,
     noise_lut_gpu_tex: GpuAllocatedTexture,
@@ -1319,6 +1338,8 @@ impl VulkanRenderer {
             descriptor_pool: 0,
             descriptor_set: 0,
             pipeline_layout: 0,
+            pipeline_cache: 0,
+            pipeline_cache_hash: 0,
             showcase_gpu_tex: GpuAllocatedTexture::default(),
             glyph_atlas_gpu_tex: GpuAllocatedTexture::default(),
             noise_lut_gpu_tex: GpuAllocatedTexture::default(),
@@ -1676,9 +1697,127 @@ impl VulkanRenderer {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn compute_spirv_fnv1a64(vert_spv: &[u32], frag_spv: &[u32]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &w in vert_spv.iter().chain(frag_spv.iter()) {
+            for b in w.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn pipeline_cache_file_path(hash: u64) -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("TMPDIR")
+            .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+            .map(std::path::PathBuf::from)?;
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        Some(dir.join(format!("iguanodon_vk_pcache_{hash:016x}.bin")))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn load_or_create_pipeline_cache(
+        fns: &VulkanFnTable,
+        device: VkDevice,
+        props: &VkPhysicalDeviceProperties,
+        hash: u64,
+    ) -> VkPipelineCache {
+        let Some(create_cache) = fns.vkCreatePipelineCache else {
+            return 0;
+        };
+        let valid_blob = Self::pipeline_cache_file_path(hash)
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|bytes| {
+                // Validate Vulkan 1.0+ VkPipelineCacheHeaderVersionOne (32 bytes) before passing to driver
+                if bytes.len() < 32 {
+                    return false;
+                }
+                let hdr_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let hdr_ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                let vendor = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                let dev_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                hdr_len == 32
+                    && hdr_ver == 1
+                    && vendor == props.vendor_id
+                    && dev_id == props.device_id
+                    && bytes[16..32] == props.pipeline_cache_uuid
+            });
+
+        let (init_size, init_ptr) = match &valid_blob {
+            Some(b) => (b.len(), b.as_ptr() as *const c_void),
+            None => (0, ptr::null()),
+        };
+        let info = VkPipelineCacheCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            initial_data_size: init_size,
+            p_initial_data: init_ptr,
+        };
+        let mut cache: VkPipelineCache = 0;
+        if create_cache(device, &info, ptr::null(), &mut cache) == VK_SUCCESS && cache != 0 {
+            return cache;
+        }
+        if init_size > 0 {
+            let empty_info = VkPipelineCacheCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                initial_data_size: 0,
+                p_initial_data: ptr::null(),
+            };
+            let _ = create_cache(device, &empty_info, ptr::null(), &mut cache);
+        }
+        cache
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn persist_pipeline_cache_to_disk(
+        fns: &VulkanFnTable,
+        device: VkDevice,
+        cache: VkPipelineCache,
+        hash: u64,
+    ) {
+        if cache == 0 || device.is_null() {
+            return;
+        }
+        let Some(get_data) = fns.vkGetPipelineCacheData else {
+            return;
+        };
+        let Some(target_path) = Self::pipeline_cache_file_path(hash) else {
+            return;
+        };
+        let mut size: usize = 0;
+        if get_data(device, cache, &mut size, ptr::null_mut()) != VK_SUCCESS
+            || !(32..=64 * 1024 * 1024).contains(&size)
+        {
+            return;
+        }
+        let mut buf = vec![0_u8; size];
+        if get_data(device, cache, &mut size, buf.as_mut_ptr() as *mut c_void) != VK_SUCCESS
+            || size < 32
+        {
+            return;
+        }
+        buf.truncate(size);
+        let tmp_path = target_path.with_extension(format!("tmp_{}", std::process::id()));
+        if std::fs::write(&tmp_path, &buf).is_ok()
+            && std::fs::rename(&tmp_path, &target_path).is_err()
+        {
+            let _ = std::fs::write(&target_path, &buf);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe fn create_render_pass_and_pipeline(
         fns: &VulkanFnTable,
         device: VkDevice,
+        pipeline_cache: VkPipelineCache,
         vert_mod: VkShaderModule,
         frag_mod: VkShaderModule,
         pipeline_layout: VkPipelineLayout,
@@ -1875,7 +2014,14 @@ impl VulkanRenderer {
         };
 
         let mut pipeline: VkPipeline = 0;
-        let _ = (fns.vkCreateGraphicsPipelines)(device, 0, 1, &gp_info, ptr::null(), &mut pipeline);
+        let _ = (fns.vkCreateGraphicsPipelines)(
+            device,
+            pipeline_cache,
+            1,
+            &gp_info,
+            ptr::null(),
+            &mut pipeline,
+        );
         (render_pass, pipeline)
     }
 
@@ -2476,16 +2622,14 @@ impl VulkanRenderer {
         let _ =
             (fns.vkCreatePipelineLayout)(device, &pl_info, ptr::null(), &mut pipeline_layout);
 
-        // Create offscreen RenderPass + GraphicsPipeline (VK_FORMAT_R8G8B8A8_UNORM -> TRANSFER_SRC)
-        let (offscreen_render_pass, offscreen_pipeline) = Self::create_render_pass_and_pipeline(
-            &fns,
-            device,
-            vert_shader_module,
-            frag_shader_module,
-            pipeline_layout,
-            VK_FORMAT_R8G8B8A8_UNORM,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        );
+        let pipeline_cache_hash = Self::compute_spirv_fnv1a64(&vert_spv, &frag_spv);
+        let pipeline_cache =
+            Self::load_or_create_pipeline_cache(&fns, device, &props, pipeline_cache_hash);
+
+        // Defer offscreen RenderPass + GraphicsPipeline creation lazily to `ensure_offscreen_target`
+        // so native Android/Linux WSI swapchains never pay an unused offscreen pipeline compile on startup.
+        let offscreen_render_pass: VkRenderPass = 0;
+        let offscreen_pipeline: VkPipeline = 0;
 
         // Create synchronization primitives for Swapchain presentation
         let sem_info = VkSemaphoreCreateInfo {
@@ -2521,6 +2665,8 @@ impl VulkanRenderer {
             descriptor_pool,
             descriptor_set,
             pipeline_layout,
+            pipeline_cache,
+            pipeline_cache_hash,
             showcase_gpu_tex,
             glyph_atlas_gpu_tex,
             noise_lut_gpu_tex,
@@ -2760,21 +2906,9 @@ impl VulkanRenderer {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {
             self.destroy_swapchain_dependents();
+            // Keep `swapchain_pipeline` and `swapchain_render_pass` cached across surface
+            // detach/reattach/resize/fold transitions (destroyed in `Drop` or on format change).
             if let Some(fns) = &self.fns {
-                if !self.device.is_null() {
-                    if self.swapchain_pipeline != 0 {
-                        (fns.vkDestroyPipeline)(self.device, self.swapchain_pipeline, ptr::null());
-                        self.swapchain_pipeline = 0;
-                    }
-                    if self.swapchain_render_pass != 0 {
-                        (fns.vkDestroyRenderPass)(
-                            self.device,
-                            self.swapchain_render_pass,
-                            ptr::null(),
-                        );
-                        self.swapchain_render_pass = 0;
-                    }
-                }
                 if self.surface != 0 && !self.instance.is_null() {
                     if let Some(destroy_surf) = fns.vkDestroySurfaceKHR {
                         destroy_surf(self.instance, self.surface, ptr::null());
@@ -3010,6 +3144,7 @@ impl VulkanRenderer {
             let (rp, pipe) = Self::create_render_pass_and_pipeline(
                 fns,
                 self.device,
+                self.pipeline_cache,
                 self.vert_shader_module,
                 self.frag_shader_module,
                 self.pipeline_layout,
@@ -3018,6 +3153,12 @@ impl VulkanRenderer {
             );
             self.swapchain_render_pass = rp;
             self.swapchain_pipeline = pipe;
+            Self::persist_pipeline_cache_to_disk(
+                fns,
+                self.device,
+                self.pipeline_cache,
+                self.pipeline_cache_hash,
+            );
         }
 
         let mut actual_count = 0_u32;
@@ -3095,6 +3236,12 @@ impl VulkanRenderer {
             ([q_min_x, q_min_y], [q_max_x, q_max_y])
         } else {
             let mut halo = inst.params[1] * 2.5 + inst.params[0] + 3.0;
+            let theme_ctrl_fire = border_fx == 0
+                && mat != 2
+                && inst.params[0] > 0.0
+                && inst.border_color[0] > 0.80
+                && inst.border_color[1] < 0.22
+                && inst.border_color[2] < 0.22;
             let ext_halo = (1..=6).contains(&border_fx)
                 || mat == 2
                 || mat == 5
@@ -3102,9 +3249,17 @@ impl VulkanRenderer {
                 || mat == 10;
             let rises_up = border_fx == 1 || border_fx == 2 || mat == 2 || mat == 7;
             if ext_halo {
-                halo = halo.max(36.0);
+                halo = halo.max(52.0);
+            } else if theme_ctrl_fire {
+                halo = halo.max(24.0);
             }
-            let top_halo = if rises_up { halo.max(96.0) } else { halo };
+            let top_halo = if rises_up {
+                halo.max(128.0)
+            } else if theme_ctrl_fire {
+                halo.max(28.0)
+            } else {
+                halo
+            };
             let q_min_x = inst.rect[0] - halo;
             let q_min_y = inst.rect[1] - top_halo;
             let q_max_x = inst.rect[0] + inst.rect[2] + halo;
@@ -3119,10 +3274,15 @@ impl VulkanRenderer {
                 && (inst.clip_rect[2] - inst.rect[2]).abs() < 1.0
                 && (inst.clip_rect[3] - inst.rect[3]).abs() < 1.0;
             if clip_is_self && ext_halo {
-                c_min_x -= 36.0;
-                c_min_y -= if rises_up { 96.0 } else { 36.0 };
-                c_max_x += 36.0;
-                c_max_y += 36.0;
+                c_min_x -= 52.0;
+                c_min_y -= if rises_up { 128.0 } else { 52.0 };
+                c_max_x += 52.0;
+                c_max_y += 52.0;
+            } else if clip_is_self && theme_ctrl_fire {
+                c_min_x -= 24.0;
+                c_min_y -= 28.0;
+                c_max_x += 24.0;
+                c_max_y += 24.0;
             }
             (
                 [q_min_x.max(c_min_x), q_min_y.max(c_min_y)],
@@ -3505,6 +3665,36 @@ impl VulkanRenderer {
         if self.offscreen_memory != 0 {
             (fns.vkFreeMemory)(self.device, self.offscreen_memory, ptr::null());
             self.offscreen_memory = 0;
+        }
+
+        if self.offscreen_render_pass == 0 || self.offscreen_pipeline == 0 {
+            if self.offscreen_pipeline != 0 {
+                (fns.vkDestroyPipeline)(self.device, self.offscreen_pipeline, ptr::null());
+            }
+            if self.offscreen_render_pass != 0 {
+                (fns.vkDestroyRenderPass)(self.device, self.offscreen_render_pass, ptr::null());
+            }
+            let (rp, pipe) = Self::create_render_pass_and_pipeline(
+                fns,
+                self.device,
+                self.pipeline_cache,
+                self.vert_shader_module,
+                self.frag_shader_module,
+                self.pipeline_layout,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            );
+            self.offscreen_render_pass = rp;
+            self.offscreen_pipeline = pipe;
+            if rp == 0 || pipe == 0 {
+                return false;
+            }
+            Self::persist_pipeline_cache_to_disk(
+                fns,
+                self.device,
+                self.pipeline_cache,
+                self.pipeline_cache_hash,
+            );
         }
 
         let img_info = VkImageCreateInfo {
@@ -4071,6 +4261,9 @@ impl VulkanRenderer {
         let prepared: Vec<PreparedInstance<'_>> = instances
             .iter()
             .filter_map(|inst| {
+                if inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
+                    return None;
+                }
                 let (mat, border_eff, rot_y, rot_z) =
                     iguanodon_shaders::unpack_material_border_and_rot(inst.params[3]);
                 if rot_y.abs() >= 0.0005 && !iguanodon_shaders::is_cube_3d_front_facing(rot_y) {
@@ -4103,15 +4296,15 @@ impl VulkanRenderer {
                     || border_eff == iguanodon_shaders::BorderShaderEffect::CandlelightRimBorder
                     || border_eff == iguanodon_shaders::BorderShaderEffect::FrostCrystalBorder
                     || mat == iguanodon_shaders::ShaderMaterialId::ColorCyclingGlowbar as u32;
-                let margin = if has_smoke {
-                    36.0_f32.max(inst.params[1] * 2.2)
+                let margin = if has_smoke || has_fire_border || border_eff == iguanodon_shaders::BorderShaderEffect::FrostCrystalBorder {
+                    52.0_f32.max(inst.params[1] * 2.2)
                 } else if has_ext_halo {
-                    24.0_f32.max(inst.params[1] * 2.0)
+                    42.0_f32.max(inst.params[1] * 2.0)
                 } else {
                     inst.params[1] * 2.0 + 2.0
                 };
                 let top_margin = if has_smoke || has_fire_border {
-                    margin.max(96.0)
+                    margin.max(128.0)
                 } else {
                     margin
                 };
@@ -4119,21 +4312,21 @@ impl VulkanRenderer {
                     && (inst.clip_rect[1] - inst.rect[1]).abs() < 1.0
                     && (inst.clip_rect[2] - inst.rect[2]).abs() < 1.0
                     && (inst.clip_rect[3] - inst.rect[3]).abs() < 1.0;
-                let clip_x0 = if clip_is_self && has_ext_halo { inst.clip_rect[0] - 36.0 } else { inst.clip_rect[0] };
+                let clip_x0 = if clip_is_self && has_ext_halo { inst.clip_rect[0] - 52.0 } else { inst.clip_rect[0] };
                 let clip_y0 = if clip_is_self && (has_smoke || has_fire_border) {
-                    inst.clip_rect[1] - 96.0
+                    inst.clip_rect[1] - 128.0
                 } else if clip_is_self && has_ext_halo {
-                    inst.clip_rect[1] - 36.0
+                    inst.clip_rect[1] - 52.0
                 } else {
                     inst.clip_rect[1]
                 };
                 let clip_x1 = if clip_is_self && has_ext_halo {
-                    inst.clip_rect[0] + inst.clip_rect[2] + 36.0
+                    inst.clip_rect[0] + inst.clip_rect[2] + 52.0
                 } else {
                     inst.clip_rect[0] + inst.clip_rect[2]
                 };
                 let clip_y1 = if clip_is_self && has_ext_halo {
-                    inst.clip_rect[1] + inst.clip_rect[3] + 36.0
+                    inst.clip_rect[1] + inst.clip_rect[3] + 52.0
                 } else {
                     inst.clip_rect[1] + inst.clip_rect[3]
                 };
@@ -4890,6 +5083,18 @@ impl Drop for VulkanRenderer {
                     if self.offscreen_memory != 0 {
                         (fns.vkFreeMemory)(self.device, self.offscreen_memory, ptr::null());
                     }
+                    if self.swapchain_pipeline != 0 {
+                        (fns.vkDestroyPipeline)(self.device, self.swapchain_pipeline, ptr::null());
+                        self.swapchain_pipeline = 0;
+                    }
+                    if self.swapchain_render_pass != 0 {
+                        (fns.vkDestroyRenderPass)(
+                            self.device,
+                            self.swapchain_render_pass,
+                            ptr::null(),
+                        );
+                        self.swapchain_render_pass = 0;
+                    }
                     if self.offscreen_pipeline != 0 {
                         (fns.vkDestroyPipeline)(self.device, self.offscreen_pipeline, ptr::null());
                     }
@@ -4899,6 +5104,18 @@ impl Drop for VulkanRenderer {
                             self.offscreen_render_pass,
                             ptr::null(),
                         );
+                    }
+                    if self.pipeline_cache != 0 {
+                        Self::persist_pipeline_cache_to_disk(
+                            fns,
+                            self.device,
+                            self.pipeline_cache,
+                            self.pipeline_cache_hash,
+                        );
+                        if let Some(destroy_cache) = fns.vkDestroyPipelineCache {
+                            destroy_cache(self.device, self.pipeline_cache, ptr::null());
+                        }
+                        self.pipeline_cache = 0;
                     }
                     if self.readback_buffer != 0 {
                         (fns.vkDestroyBuffer)(self.device, self.readback_buffer, ptr::null());

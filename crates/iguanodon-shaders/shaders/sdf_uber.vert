@@ -53,12 +53,16 @@ void main() {
             q_max = min(inst.rect.xy + inst.rect.zw, c_max);
         } else {
             float halo = inst.params.y * 2.5 + inst.params.x + 3.0;
+            bool theme_ctrl_fire = (border_fx == 0u && mat != 2u && inst.params.x > 0.0
+                && inst.border_color.r > 0.80 && inst.border_color.g < 0.22 && inst.border_color.b < 0.22);
             bool ext_halo = ((border_fx >= 1u && border_fx <= 6u) || mat == 2u || mat == 5u || mat == 7u || mat == 10u);
             bool rises_up = (border_fx == 1u || border_fx == 2u || mat == 2u || mat == 7u);
             if (ext_halo) {
-                halo = max(halo, 36.0);
+                halo = max(halo, 52.0);
+            } else if (theme_ctrl_fire) {
+                halo = max(halo, 24.0);
             }
-            float top_halo = rises_up ? max(halo, 96.0) : halo;
+            float top_halo = rises_up ? max(halo, 128.0) : (theme_ctrl_fire ? max(halo, 28.0) : halo);
             q_min = vec2(inst.rect.x - halo, inst.rect.y - top_halo);
             q_max = inst.rect.xy + inst.rect.zw + vec2(halo);
 
@@ -70,9 +74,13 @@ void main() {
                 abs(inst.clip_rect.z - inst.rect.z) < 1.0 &&
                 abs(inst.clip_rect.w - inst.rect.w) < 1.0;
             if (clip_is_self && ext_halo) {
-                c_min.x -= 36.0;
-                c_min.y -= (rises_up ? 96.0 : 36.0);
-                c_max += vec2(36.0);
+                c_min.x -= 52.0;
+                c_min.y -= (rises_up ? 128.0 : 52.0);
+                c_max += vec2(52.0);
+            } else if (clip_is_self && theme_ctrl_fire) {
+                c_min.x -= 24.0;
+                c_min.y -= 28.0;
+                c_max += vec2(24.0);
             }
             q_min = max(q_min, c_min);
             q_max = min(q_max, c_max);

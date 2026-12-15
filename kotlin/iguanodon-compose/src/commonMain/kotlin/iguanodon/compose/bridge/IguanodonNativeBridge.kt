@@ -230,7 +230,11 @@ class IguanodonSession(
             weight = modifier.weight,
         )
 
-        val hasVisual = modifier.bgRgba != 0 || modifier.borderW > 0f || modifier.cornerRadiusDp > 0f || modifier.clip
+        val hasVisual = modifier.bgRgba != 0 ||
+            modifier.borderRgba != 0 ||
+            modifier.borderW > 0f ||
+            modifier.cornerRadiusDp > 0f ||
+            modifier.clip
         if (hasVisual || node.hadVisualStyle) {
             node.hadVisualStyle = hasVisual
             encoder.encodeSetVisualStyle(
