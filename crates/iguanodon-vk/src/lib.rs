@@ -1260,6 +1260,9 @@ pub struct VulkanRenderer {
     pipeline_layout: VkPipelineLayout,
     pipeline_cache: VkPipelineCache,
     pipeline_cache_hash: u64,
+    pipeline_cache_warm: bool,
+    async_pipeline_slot: std::sync::Arc<std::sync::Mutex<Option<(u32, VkPipeline)>>>,
+    async_pipeline_join: Option<std::thread::JoinHandle<()>>,
     showcase_gpu_tex: GpuAllocatedTexture,
     glyph_atlas_gpu_tex: GpuAllocatedTexture,
     noise_lut_gpu_tex: GpuAllocatedTexture,
@@ -1305,6 +1308,7 @@ pub struct VulkanRenderer {
     pub portability_subset_ready: bool,
     pub translucent_swapchain: bool,
     pub textures: Vec<GpuImageTexture>,
+    pub texture_generation: u32,
 }
 
 impl Default for VulkanRenderer {
@@ -1340,6 +1344,9 @@ impl VulkanRenderer {
             pipeline_layout: 0,
             pipeline_cache: 0,
             pipeline_cache_hash: 0,
+            pipeline_cache_warm: false,
+            async_pipeline_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            async_pipeline_join: None,
             showcase_gpu_tex: GpuAllocatedTexture::default(),
             glyph_atlas_gpu_tex: GpuAllocatedTexture::default(),
             noise_lut_gpu_tex: GpuAllocatedTexture::default(),
@@ -1382,7 +1389,8 @@ impl VulkanRenderer {
             hardware_active: false,
             portability_subset_ready: true,
             translucent_swapchain: false,
-            textures: Vec::new(),
+            textures: vec![GpuImageTexture::generate_showcase_image(1, 128, 128)],
+            texture_generation: 1,
         }
     }
 
@@ -1725,9 +1733,9 @@ impl VulkanRenderer {
         device: VkDevice,
         props: &VkPhysicalDeviceProperties,
         hash: u64,
-    ) -> VkPipelineCache {
+    ) -> (VkPipelineCache, bool) {
         let Some(create_cache) = fns.vkCreatePipelineCache else {
-            return 0;
+            return (0, false);
         };
         let valid_blob = Self::pipeline_cache_file_path(hash)
             .and_then(|p| std::fs::read(p).ok())
@@ -1760,7 +1768,7 @@ impl VulkanRenderer {
         };
         let mut cache: VkPipelineCache = 0;
         if create_cache(device, &info, ptr::null(), &mut cache) == VK_SUCCESS && cache != 0 {
-            return cache;
+            return (cache, init_size > 0);
         }
         if init_size > 0 {
             let empty_info = VkPipelineCacheCreateInfo {
@@ -1772,12 +1780,14 @@ impl VulkanRenderer {
             };
             let _ = create_cache(device, &empty_info, ptr::null(), &mut cache);
         }
-        cache
+        (cache, false)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe fn persist_pipeline_cache_to_disk(
-        fns: &VulkanFnTable,
+    unsafe fn persist_pipeline_cache_with_fn(
+        get_data_opt: Option<
+            unsafe extern "C" fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> VkResult,
+        >,
         device: VkDevice,
         cache: VkPipelineCache,
         hash: u64,
@@ -1785,7 +1795,7 @@ impl VulkanRenderer {
         if cache == 0 || device.is_null() {
             return;
         }
-        let Some(get_data) = fns.vkGetPipelineCacheData else {
+        let Some(get_data) = get_data_opt else {
             return;
         };
         let Some(target_path) = Self::pipeline_cache_file_path(hash) else {
@@ -1814,24 +1824,30 @@ impl VulkanRenderer {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe fn create_render_pass_and_pipeline(
+    unsafe fn persist_pipeline_cache_to_disk(
         fns: &VulkanFnTable,
         device: VkDevice,
-        pipeline_cache: VkPipelineCache,
-        vert_mod: VkShaderModule,
-        frag_mod: VkShaderModule,
-        pipeline_layout: VkPipelineLayout,
+        cache: VkPipelineCache,
+        hash: u64,
+    ) {
+        Self::persist_pipeline_cache_with_fn(fns.vkGetPipelineCacheData, device, cache, hash);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn create_render_pass_only(
+        fns: &VulkanFnTable,
+        device: VkDevice,
         color_format: u32,
         final_layout: u32,
-    ) -> (VkRenderPass, VkPipeline) {
+    ) -> VkRenderPass {
         let color_att = VkAttachmentDescription {
             flags: 0,
             format: color_format,
-            samples: 1,      // VK_SAMPLE_COUNT_1_BIT
-            load_op: 1,      // VK_ATTACHMENT_LOAD_OP_CLEAR
-            store_op: 0,     // VK_ATTACHMENT_STORE_OP_STORE
-            stencil_load_op: 2,  // DONT_CARE
-            stencil_store_op: 1, // DONT_CARE
+            samples: 1,
+            load_op: 1,
+            store_op: 0,
+            stencil_load_op: 2,
+            stencil_store_op: 1,
             initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             final_layout,
         };
@@ -1841,7 +1857,7 @@ impl VulkanRenderer {
         };
         let subpass = VkSubpassDescription {
             flags: 0,
-            pipeline_bind_point: 0, // VK_PIPELINE_BIND_POINT_GRAPHICS
+            pipeline_bind_point: 0,
             input_attachment_count: 0,
             p_input_attachments: ptr::null(),
             color_attachment_count: 1,
@@ -1852,12 +1868,12 @@ impl VulkanRenderer {
             p_preserve_attachments: ptr::null(),
         };
         let dep = VkSubpassDependency {
-            src_subpass: u32::MAX, // VK_SUBPASS_EXTERNAL
+            src_subpass: u32::MAX,
             dst_subpass: 0,
             src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             src_access_mask: 0,
-            dst_access_mask: 0x00000180, // COLOR_ATTACHMENT_READ | COLOR_ATTACHMENT_WRITE
+            dst_access_mask: 0x00000180,
             dependency_flags: 0,
         };
         let rp_info = VkRenderPassCreateInfo {
@@ -1873,7 +1889,30 @@ impl VulkanRenderer {
         };
         let mut render_pass: VkRenderPass = 0;
         if (fns.vkCreateRenderPass)(device, &rp_info, ptr::null(), &mut render_pass) != VK_SUCCESS {
-            return (0, 0);
+            return 0;
+        }
+        render_pass
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn create_pipeline_with_fn(
+        create_pipelines_fn: unsafe extern "C" fn(
+            VkDevice,
+            u64,
+            u32,
+            *const VkGraphicsPipelineCreateInfo,
+            *const c_void,
+            *mut VkPipeline,
+        ) -> VkResult,
+        device: VkDevice,
+        pipeline_cache: VkPipelineCache,
+        vert_mod: VkShaderModule,
+        frag_mod: VkShaderModule,
+        pipeline_layout: VkPipelineLayout,
+        render_pass: VkRenderPass,
+    ) -> VkPipeline {
+        if render_pass == 0 {
+            return 0;
         }
 
         let entry_name = b"main\0".as_ptr() as *const c_char;
@@ -2014,13 +2053,41 @@ impl VulkanRenderer {
         };
 
         let mut pipeline: VkPipeline = 0;
-        let _ = (fns.vkCreateGraphicsPipelines)(
+        let _ = create_pipelines_fn(
             device,
             pipeline_cache,
             1,
             &gp_info,
             ptr::null(),
             &mut pipeline,
+        );
+        pipeline
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn create_render_pass_and_pipeline(
+        fns: &VulkanFnTable,
+        device: VkDevice,
+        pipeline_cache: VkPipelineCache,
+        vert_mod: VkShaderModule,
+        frag_mod: VkShaderModule,
+        pipeline_layout: VkPipelineLayout,
+        color_format: u32,
+        final_layout: u32,
+    ) -> (VkRenderPass, VkPipeline) {
+        let render_pass = Self::create_render_pass_only(fns, device, color_format, final_layout);
+        if render_pass == 0 {
+            return (0, 0);
+        }
+        let pipeline = Self::create_pipeline_with_fn(
+            fns.vkCreateGraphicsPipelines,
+            device,
+            pipeline_cache,
+            vert_mod,
+            frag_mod,
+            pipeline_layout,
+            render_pass,
         );
         (render_pass, pipeline)
     }
@@ -2623,7 +2690,7 @@ impl VulkanRenderer {
             (fns.vkCreatePipelineLayout)(device, &pl_info, ptr::null(), &mut pipeline_layout);
 
         let pipeline_cache_hash = Self::compute_spirv_fnv1a64(&vert_spv, &frag_spv);
-        let pipeline_cache =
+        let (pipeline_cache, pipeline_cache_warm) =
             Self::load_or_create_pipeline_cache(&fns, device, &props, pipeline_cache_hash);
 
         // Defer offscreen RenderPass + GraphicsPipeline creation lazily to `ensure_offscreen_target`
@@ -2652,6 +2719,45 @@ impl VulkanRenderer {
         let mut in_flight_fence: VkFence = 0;
         let _ = (fns.vkCreateFence)(device, &fence_info, ptr::null(), &mut in_flight_fence);
 
+        let async_pipeline_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut init_sc_format = VK_FORMAT_B8G8R8A8_UNORM;
+        let mut init_sc_rp: VkRenderPass = 0;
+        let mut async_pipeline_join: Option<std::thread::JoinHandle<()>> = None;
+
+        #[cfg(target_os = "android")]
+        if !pipeline_cache_warm {
+            init_sc_format = VK_FORMAT_R8G8B8A8_UNORM;
+            init_sc_rp = Self::create_render_pass_only(
+                &fns,
+                device,
+                init_sc_format,
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            );
+            if init_sc_rp != 0 {
+                let create_fn = fns.vkCreateGraphicsPipelines;
+                let get_cache_fn = fns.vkGetPipelineCacheData;
+                let dev_addr = device as usize;
+                let p_cache = pipeline_cache;
+                let p_hash = pipeline_cache_hash;
+                let v_mod = vert_shader_module;
+                let f_mod = frag_shader_module;
+                let p_layout = pipeline_layout;
+                let rp = init_sc_rp;
+                let fmt = init_sc_format;
+                let slot = std::sync::Arc::clone(&async_pipeline_slot);
+                async_pipeline_join = Some(std::thread::spawn(move || {
+                    let dev = dev_addr as VkDevice;
+                    let pipe = Self::create_pipeline_with_fn(
+                        create_fn, dev, p_cache, v_mod, f_mod, p_layout, rp,
+                    );
+                    Self::persist_pipeline_cache_with_fn(get_cache_fn, dev, p_cache, p_hash);
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some((fmt, pipe));
+                    }
+                }));
+            }
+        }
+
         Some(Self {
             fns: Some(fns),
             instance,
@@ -2667,6 +2773,9 @@ impl VulkanRenderer {
             pipeline_layout,
             pipeline_cache,
             pipeline_cache_hash,
+            pipeline_cache_warm,
+            async_pipeline_slot,
+            async_pipeline_join,
             showcase_gpu_tex,
             glyph_atlas_gpu_tex,
             noise_lut_gpu_tex,
@@ -2695,12 +2804,12 @@ impl VulkanRenderer {
             readback_capacity: 0,
             surface: 0,
             swapchain: 0,
-            swapchain_format: VK_FORMAT_B8G8R8A8_UNORM,
+            swapchain_format: init_sc_format,
             swapchain_extent: (0, 0),
             swapchain_images: Vec::new(),
             swapchain_views: Vec::new(),
             swapchain_fbs: Vec::new(),
-            swapchain_render_pass: 0,
+            swapchain_render_pass: init_sc_rp,
             swapchain_pipeline: 0,
             image_available_sem,
             render_finished_sem,
@@ -2710,6 +2819,7 @@ impl VulkanRenderer {
             portability_subset_ready: true,
             translucent_swapchain: false,
             textures: vec![showcase_cpu],
+            texture_generation: 1,
         })
     }
 
@@ -2872,6 +2982,7 @@ impl VulkanRenderer {
         } else {
             self.textures[0] = tex;
         }
+        self.texture_generation = self.texture_generation.wrapping_add(1).max(1);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3130,35 +3241,96 @@ impl VulkanRenderer {
         self.swapchain = swapchain;
         self.swapchain_extent = (ext_w, ext_h);
 
-        if self.swapchain_render_pass == 0
-            || self.swapchain_pipeline == 0
-            || self.swapchain_format != chosen_format
-        {
+        // Harvest any finished background pipeline compile before checking swapchain render pass / pipeline
+        if self.swapchain_pipeline == 0 {
+            if let Ok(mut guard) = self.async_pipeline_slot.try_lock() {
+                if let Some((fmt, pipe)) = guard.take() {
+                    if fmt == chosen_format && pipe != 0 {
+                        self.swapchain_pipeline = pipe;
+                        self.pipeline_cache_warm = true;
+                        if let Some(h) = self.async_pipeline_join.take() {
+                            let _ = h.join();
+                        }
+                    } else if pipe != 0 {
+                        (fns.vkDestroyPipeline)(self.device, pipe, ptr::null());
+                    }
+                }
+            }
+        }
+
+        let format_changed = self.swapchain_render_pass == 0 || self.swapchain_format != chosen_format;
+        if format_changed {
+            if let Some(h) = self.async_pipeline_join.take() {
+                let _ = h.join();
+            }
+            if let Ok(mut guard) = self.async_pipeline_slot.lock() {
+                if let Some((_, stale_pipe)) = guard.take() {
+                    if stale_pipe != 0 {
+                        (fns.vkDestroyPipeline)(self.device, stale_pipe, ptr::null());
+                    }
+                }
+            }
             if self.swapchain_pipeline != 0 {
                 (fns.vkDestroyPipeline)(self.device, self.swapchain_pipeline, ptr::null());
+                self.swapchain_pipeline = 0;
             }
             if self.swapchain_render_pass != 0 {
                 (fns.vkDestroyRenderPass)(self.device, self.swapchain_render_pass, ptr::null());
             }
             self.swapchain_format = chosen_format;
-            let (rp, pipe) = Self::create_render_pass_and_pipeline(
+            self.swapchain_render_pass = Self::create_render_pass_only(
                 fns,
                 self.device,
-                self.pipeline_cache,
-                self.vert_shader_module,
-                self.frag_shader_module,
-                self.pipeline_layout,
                 chosen_format,
                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             );
-            self.swapchain_render_pass = rp;
-            self.swapchain_pipeline = pipe;
-            Self::persist_pipeline_cache_to_disk(
-                fns,
-                self.device,
-                self.pipeline_cache,
-                self.pipeline_cache_hash,
-            );
+        }
+
+        if self.swapchain_render_pass != 0
+            && self.swapchain_pipeline == 0
+            && self.async_pipeline_join.is_none()
+        {
+            if self.pipeline_cache_warm || !cfg!(target_os = "android") {
+                self.swapchain_pipeline = Self::create_pipeline_with_fn(
+                    fns.vkCreateGraphicsPipelines,
+                    self.device,
+                    self.pipeline_cache,
+                    self.vert_shader_module,
+                    self.frag_shader_module,
+                    self.pipeline_layout,
+                    self.swapchain_render_pass,
+                );
+                Self::persist_pipeline_cache_to_disk(
+                    fns,
+                    self.device,
+                    self.pipeline_cache,
+                    self.pipeline_cache_hash,
+                );
+            } else {
+                // Cold cache miss on Android: compile VkPipeline off the Main UI Thread so
+                // SurfaceView.surfaceCreated returns in < 2ms with zero risk of Android ANR!
+                let create_fn = fns.vkCreateGraphicsPipelines;
+                let get_cache_fn = fns.vkGetPipelineCacheData;
+                let dev_addr = self.device as usize;
+                let p_cache = self.pipeline_cache;
+                let p_hash = self.pipeline_cache_hash;
+                let v_mod = self.vert_shader_module;
+                let f_mod = self.frag_shader_module;
+                let p_layout = self.pipeline_layout;
+                let rp = self.swapchain_render_pass;
+                let fmt = chosen_format;
+                let slot = std::sync::Arc::clone(&self.async_pipeline_slot);
+                self.async_pipeline_join = Some(std::thread::spawn(move || {
+                    let dev = dev_addr as VkDevice;
+                    let pipe = Self::create_pipeline_with_fn(
+                        create_fn, dev, p_cache, v_mod, f_mod, p_layout, rp,
+                    );
+                    Self::persist_pipeline_cache_with_fn(get_cache_fn, dev, p_cache, p_hash);
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some((fmt, pipe));
+                    }
+                }));
+            }
         }
 
         let mut actual_count = 0_u32;
@@ -3216,7 +3388,8 @@ impl VulkanRenderer {
             self.swapchain_fbs.push(fb);
         }
 
-        !self.swapchain_fbs.is_empty() && self.swapchain_pipeline != 0
+        !self.swapchain_fbs.is_empty()
+            && (self.swapchain_pipeline != 0 || self.async_pipeline_join.is_some())
     }
 
     #[inline]
@@ -3254,7 +3427,7 @@ impl VulkanRenderer {
                 halo = halo.max(24.0);
             }
             let top_halo = if rises_up {
-                halo.max(128.0)
+                halo.max(156.0)
             } else if theme_ctrl_fire {
                 halo.max(28.0)
             } else {
@@ -3275,7 +3448,7 @@ impl VulkanRenderer {
                 && (inst.clip_rect[3] - inst.rect[3]).abs() < 1.0;
             if clip_is_self && ext_halo {
                 c_min_x -= 52.0;
-                c_min_y -= if rises_up { 128.0 } else { 52.0 };
+                c_min_y -= if rises_up { 156.0 } else { 52.0 };
                 c_max_x += 52.0;
                 c_max_y += 52.0;
             } else if clip_is_self && theme_ctrl_fire {
@@ -3431,6 +3604,21 @@ impl VulkanRenderer {
             }
 
             let fns = self.fns.as_ref()?;
+            if self.swapchain_pipeline == 0 {
+                if let Ok(mut guard) = self.async_pipeline_slot.try_lock() {
+                    if let Some((fmt, pipe)) = guard.take() {
+                        if fmt == self.swapchain_format && pipe != 0 {
+                            self.swapchain_pipeline = pipe;
+                            self.pipeline_cache_warm = true;
+                            if let Some(h) = self.async_pipeline_join.take() {
+                                let _ = h.join();
+                            }
+                        } else if pipe != 0 {
+                            (fns.vkDestroyPipeline)(self.device, pipe, ptr::null());
+                        }
+                    }
+                }
+            }
             let acquire_fn = fns.vkAcquireNextImageKHR?;
             let present_fn = fns.vkQueuePresentKHR?;
 
@@ -3457,8 +3645,11 @@ impl VulkanRenderer {
 
             let _ = (fns.vkResetFences)(self.device, 1, &self.in_flight_fence);
 
-            // Upload instances to GPU SSBO & expanded 2D quad vertices to GPU Vertex Buffer
-            let draw_instances = self.upload_instances_and_vertices(fns, instances);
+            let draw_instances = if self.swapchain_pipeline != 0 {
+                self.upload_instances_and_vertices(fns, instances)
+            } else {
+                0
+            };
 
             let (sc_w, sc_h) = self.swapchain_extent;
             let fb = *self.swapchain_fbs.get(img_idx as usize)?;
@@ -3506,51 +3697,55 @@ impl VulkanRenderer {
                 p_clear_values: &clear_val,
             };
             (fns.vkCmdBeginRenderPass)(cb, &rp_begin, 0);
-            (fns.vkCmdBindPipeline)(cb, 0, self.swapchain_pipeline);
-            (fns.vkCmdBindDescriptorSets)(
-                cb,
-                0,
-                self.pipeline_layout,
-                0,
-                1,
-                &self.descriptor_set,
-                0,
-                ptr::null(),
-            );
-            let vp = VkViewport {
-                x: 0.0,
-                y: 0.0,
-                width: sc_w as f32,
-                height: sc_h as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            let scissor = VkRect2D {
-                offset: VkOffset2D { x: 0, y: 0 },
-                extent: VkExtent2D {
-                    width: sc_w,
-                    height: sc_h,
-                },
-            };
-            (fns.vkCmdSetViewport)(cb, 0, 1, &vp);
-            (fns.vkCmdSetScissor)(cb, 0, 1, &scissor);
+            let draw_calls = if self.swapchain_pipeline != 0 {
+                (fns.vkCmdBindPipeline)(cb, 0, self.swapchain_pipeline);
+                (fns.vkCmdBindDescriptorSets)(
+                    cb,
+                    0,
+                    self.pipeline_layout,
+                    0,
+                    1,
+                    &self.descriptor_set,
+                    0,
+                    ptr::null(),
+                );
+                let vp = VkViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: sc_w as f32,
+                    height: sc_h as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                };
+                let scissor = VkRect2D {
+                    offset: VkOffset2D { x: 0, y: 0 },
+                    extent: VkExtent2D {
+                        width: sc_w,
+                        height: sc_h,
+                    },
+                };
+                (fns.vkCmdSetViewport)(cb, 0, 1, &vp);
+                (fns.vkCmdSetScissor)(cb, 0, 1, &scissor);
 
-            let pc = SdfPushConstants {
-                viewport: [width.max(1) as f32, height.max(1) as f32],
-                pointer: [pointer.x, pointer.y],
-                time_sec,
-                flags: 0,
-                _pad: [0.0; 2],
+                let pc = SdfPushConstants {
+                    viewport: [width.max(1) as f32, height.max(1) as f32],
+                    pointer: [pointer.x, pointer.y],
+                    time_sec,
+                    flags: 0,
+                    _pad: [0.0; 2],
+                };
+                (fns.vkCmdPushConstants)(
+                    cb,
+                    self.pipeline_layout,
+                    VK_SHADER_STAGE_ALL_GRAPHICS,
+                    0,
+                    std::mem::size_of::<SdfPushConstants>() as u32,
+                    &pc as *const _ as *const c_void,
+                );
+                self.record_indexed_draws(fns, cb, instances, draw_instances)
+            } else {
+                0
             };
-            (fns.vkCmdPushConstants)(
-                cb,
-                self.pipeline_layout,
-                VK_SHADER_STAGE_ALL_GRAPHICS,
-                0,
-                std::mem::size_of::<SdfPushConstants>() as u32,
-                &pc as *const _ as *const c_void,
-            );
-            let draw_calls = self.record_indexed_draws(fns, cb, instances, draw_instances);
             (fns.vkCmdEndRenderPass)(cb);
 
             if self.query_pool != 0 {
@@ -4304,7 +4499,7 @@ impl VulkanRenderer {
                     inst.params[1] * 2.0 + 2.0
                 };
                 let top_margin = if has_smoke || has_fire_border {
-                    margin.max(128.0)
+                    margin.max(156.0)
                 } else {
                     margin
                 };
@@ -4314,7 +4509,7 @@ impl VulkanRenderer {
                     && (inst.clip_rect[3] - inst.rect[3]).abs() < 1.0;
                 let clip_x0 = if clip_is_self && has_ext_halo { inst.clip_rect[0] - 52.0 } else { inst.clip_rect[0] };
                 let clip_y0 = if clip_is_self && (has_smoke || has_fire_border) {
-                    inst.clip_rect[1] - 128.0
+                    inst.clip_rect[1] - 156.0
                 } else if clip_is_self && has_ext_halo {
                     inst.clip_rect[1] - 52.0
                 } else {
@@ -4895,8 +5090,8 @@ impl VulkanRenderer {
                                 }
                             }
                         } else if span_min_x + 4 <= span_max_x {
-                            // Interpolated span for top/bottom smoke, fire tendrils, or SubtleGlassReflection edges
-                            let stride = if p.has_fire_border { 4_u32 } else { 8_u32 };
+                            // Interpolated span for top/bottom smoke or SubtleGlassReflection edges; 1px exact evaluation for razor-thin flame tongues
+                            let stride = if p.has_fire_border { 1_u32 } else { 8_u32 };
                             let inv_stride = 1.0 / (stride as f32);
                             let mut x = span_min_x;
                             let (mut fg_prev, mut a_prev) =
@@ -5082,6 +5277,16 @@ impl Drop for VulkanRenderer {
                     }
                     if self.offscreen_memory != 0 {
                         (fns.vkFreeMemory)(self.device, self.offscreen_memory, ptr::null());
+                    }
+                    if let Some(h) = self.async_pipeline_join.take() {
+                        let _ = h.join();
+                    }
+                    if let Ok(mut guard) = self.async_pipeline_slot.lock() {
+                        if let Some((_, pending_pipe)) = guard.take() {
+                            if pending_pipe != 0 {
+                                (fns.vkDestroyPipeline)(self.device, pending_pipe, ptr::null());
+                            }
+                        }
                     }
                     if self.swapchain_pipeline != 0 {
                         (fns.vkDestroyPipeline)(self.device, self.swapchain_pipeline, ptr::null());

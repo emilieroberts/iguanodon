@@ -21,7 +21,35 @@
 
 use iguanodon_core::{Color, Point};
 
+pub mod fireflies;
+pub mod frost;
+pub mod hearts;
 pub mod monarch;
+pub mod snowflakes;
+pub mod swallows;
+
+/// Magic marker stored in `shadow_color.y` when `GlobalRaindrops`, `GlobalFog`,
+/// `GlobalRisingSmoke`, or `GlobalCandlelight` is pinned per Home Screen page
+/// (`shadow_color.x = page_sim_time`, `shadow_color.z = flock_seed`, `shadow_color.w = speed_mul`).
+pub const ATMO_PAGE_MAGIC: f32 = 1720.0;
+
+/// Maps the Fog Speed slider (`0.05..=1.00`) to a simulation time-rate multiplier where the
+/// previous full speed (`1.00x`) sits near the top of the slider (`~91%`) and lower values let
+/// the user slow the fog drift down dramatically (`0.08x` at `5%`).
+#[inline]
+pub fn fog_speed_multiplier(speed_slider: f32) -> f32 {
+    let u = ((speed_slider.clamp(0.05, 1.00) - 0.05) / 0.95).clamp(0.0, 1.0);
+    0.08 + 1.02 * u.powf(1.05)
+}
+
+/// Maps the Rising Smoke Speed slider (`0.05..=1.00`) to a simulation time-rate multiplier
+/// calibrated so `0.70` (`70%`) equals the baseline `1.00x` speed, `0.05` slows to `0.12x`,
+/// and `1.00` boosts to `1.55x`.
+#[inline]
+pub fn smoke_speed_multiplier(speed_slider: f32) -> f32 {
+    let u = ((speed_slider.clamp(0.05, 1.00) - 0.05) / 0.95).clamp(0.0, 1.0);
+    0.12 + 1.43 * u.powf(1.28)
+}
 
 pub const SPIRV_MAGIC: u32 = 0x07230203;
 
@@ -52,6 +80,11 @@ pub enum ShaderMaterialId {
     GlobalCandlelight = 20,
     TranslucentJellyfish = 21,
     GlobalMonarchButterflies = 22,
+    GlobalFireflies = 23,
+    GlobalSnowflakes = 24,
+    GlobalSwallows = 25,
+    GlobalHearts = 26,
+    GlobalFrost = 27,
 }
 
 impl ShaderMaterialId {
@@ -94,6 +127,11 @@ impl ShaderMaterialId {
             20 => Self::GlobalCandlelight,
             21 => Self::TranslucentJellyfish,
             22 => Self::GlobalMonarchButterflies,
+            23 => Self::GlobalFireflies,
+            24 => Self::GlobalSnowflakes,
+            25 => Self::GlobalSwallows,
+            26 => Self::GlobalHearts,
+            27 => Self::GlobalFrost,
             _ => Self::StandardSdf,
         }
     }
@@ -123,6 +161,11 @@ impl ShaderMaterialId {
             Self::GlobalCandlelight => "Global Candlelight",
             Self::TranslucentJellyfish => "Translucent Jellyfish",
             Self::GlobalMonarchButterflies => "Global Monarch Butterflies",
+            Self::GlobalFireflies => "Global Fireflies",
+            Self::GlobalSnowflakes => "Global Snowflakes",
+            Self::GlobalSwallows => "Global Swallows",
+            Self::GlobalHearts => "Global Hearts",
+            Self::GlobalFrost => "Global Frost",
         }
     }
 }
@@ -742,6 +785,83 @@ pub fn evaluate_sdf_shape(local_pt: Point, half_extents: Point, radius: f32, p: 
     } else {
         evaluate_sdf_superellipse(local_pt, half_extents, radius, p)
     }
+}
+
+#[inline]
+pub(crate) fn eval_shape_flame_spans(rect: [f32; 4], radius: f32, exponent_p: f32) -> (f32, f32) {
+    let hx = rect[2] * 0.5;
+    let hy = rect[3] * 0.5;
+    if exponent_p >= 5.5 {
+        let r_box = hx.min(hy).max(1.0);
+        let n = (exponent_p + 0.5).floor().clamp(5.0, 24.0);
+        let cr = radius.abs().clamp(0.0, r_box * 0.35);
+        let an = std::f32::consts::PI / n;
+        let n_int = n as i32;
+        let apothem = if (n_int & 3) == 0 {
+            (r_box - cr).max(0.5)
+        } else {
+            ((r_box - cr) * an.cos()).max(0.5)
+        };
+        let poly_half_w = apothem + cr;
+        return (poly_half_w, apothem * 0.80 + cr * 0.35);
+    }
+    let r = radius.abs().clamp(0.0, hx.min(hy));
+    let round_ratio = (r / hx.max(1.0)).clamp(0.0, 1.0);
+    let icon_deck = hx * (0.76 + (0.68 - 0.76) * round_ratio);
+    (hx, icon_deck)
+}
+
+#[inline]
+pub(crate) fn eval_shape_top_y(qpx: f32, rect: [f32; 4], radius: f32, exponent_p: f32) -> f32 {
+    let hx = rect[2] * 0.5;
+    let hy = rect[3] * 0.5;
+    let cx = rect[0] + hx;
+    let cy = rect[1] + hy;
+    if exponent_p >= 5.5 {
+        let cr = radius.abs();
+        let half_ext = Point::new(hx, hy);
+        let mut y_lo = rect[1] - 1.0;
+        let mut y_hi = cy;
+        let mut d_hi =
+            evaluate_sdf_regular_polygon(Point::new(qpx - cx, y_hi - cy), half_ext, cr, exponent_p);
+        if d_hi >= 0.0 {
+            return y_hi;
+        }
+        let mut d_lo =
+            evaluate_sdf_regular_polygon(Point::new(qpx - cx, y_lo - cy), half_ext, cr, exponent_p);
+        for _ in 0..6 {
+            let y_mid = 0.5 * (y_lo + y_hi);
+            let d_mid = evaluate_sdf_regular_polygon(
+                Point::new(qpx - cx, y_mid - cy),
+                half_ext,
+                cr,
+                exponent_p,
+            );
+            if d_mid > 0.0 {
+                y_lo = y_mid;
+                d_lo = d_mid;
+            } else {
+                y_hi = y_mid;
+                d_hi = d_mid;
+            }
+        }
+        let t = (d_lo / (d_lo - d_hi).max(1e-4)).clamp(0.0, 1.0);
+        return y_lo + (y_hi - y_lo) * t;
+    }
+    let r = radius.abs().clamp(0.0, hx.min(hy));
+    let dx = (qpx - cx).abs();
+    let flat_span = (hx - r).max(0.0);
+    if dx <= flat_span || r <= 0.01 {
+        return rect[1];
+    }
+    let qx = dx - flat_span;
+    if qx >= r {
+        return rect[1] + r;
+    }
+    let p = exponent_p.clamp(1.0, 4.75);
+    let u = (qx / r).clamp(0.0, 1.0);
+    let qy = r * (1.0 - u.powf(p)).max(0.0).powf(1.0 / p);
+    rect[1] + (r - qy)
 }
 
 #[inline]
@@ -1840,20 +1960,20 @@ pub fn eval_complex_fire_palette(
     let high_k = ((b - 0.50) / 0.50).clamp(0.0, 1.0);
     let int_t = ((intensity.clamp(0.08, 1.15) - 0.10) / 0.90).clamp(0.0, 1.0);
 
-    let stop0 = Color::rgba(0.42, 0.038, 0.008, 1.0)
-        .lerp(Color::rgba(0.10, 0.006, 0.003, 1.0), low_k)
-        .lerp(Color::rgba(0.48, 0.048, 0.010, 1.0), high_k);
-    let stop1 = Color::rgba(0.86, 0.200, 0.018, 1.0)
-        .lerp(Color::rgba(0.44, 0.045, 0.008, 1.0), low_k)
-        .lerp(Color::rgba(0.94, 0.260, 0.024, 1.0), high_k);
-    let stop2 = Color::rgba(1.00, 0.480, 0.035, 1.0)
-        .lerp(Color::rgba(0.84, 0.190, 0.018, 1.0), low_k)
-        .lerp(Color::rgba(1.00, 0.580, 0.065, 1.0), high_k);
-    let stop3 = Color::rgba(1.00, 0.720, 0.095, 1.0)
-        .lerp(Color::rgba(0.98, 0.440, 0.045, 1.0), low_k)
-        .lerp(Color::rgba(1.00, 0.840, 0.220, 1.0), high_k);
+    let stop0 = Color::rgba(0.46, 0.065, 0.008, 1.0)
+        .lerp(Color::rgba(0.14, 0.004, 0.004, 1.0), low_k)
+        .lerp(Color::rgba(0.76, 0.400, 0.020, 1.0), high_k);
+    let stop1 = Color::rgba(0.92, 0.280, 0.020, 1.0)
+        .lerp(Color::rgba(0.56, 0.018, 0.008, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.730, 0.060, 1.0), high_k);
+    let stop2 = Color::rgba(1.00, 0.560, 0.055, 1.0)
+        .lerp(Color::rgba(0.88, 0.050, 0.012, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.890, 0.180, 1.0), high_k);
+    let stop3 = Color::rgba(1.00, 0.820, 0.220, 1.0)
+        .lerp(Color::rgba(1.00, 0.120, 0.018, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.960, 0.460, 1.0), high_k);
 
-    let heat_curve = (1.02 + (1.52 - 1.02) * low_k) * (1.0 - high_k) + 0.86 * high_k;
+    let heat_curve = (0.98 + (1.42 - 0.98) * low_k) * (1.0 - high_k) + 0.76 * high_k;
     let h = (body_heat.clamp(0.0, 1.0).powf(heat_curve) * (0.98 + 0.02 * int_t)).clamp(0.0, 1.0);
     let mut core = if h < 0.34 {
         stop0.lerp(stop1, h / 0.34)
@@ -1863,44 +1983,536 @@ pub fn eval_complex_fire_palette(
         stop2.lerp(stop3, (h - 0.68) / 0.32)
     };
 
-    let ruby_undertone = Color::rgba(0.46, 0.032, 0.018, 1.0)
-        .lerp(Color::rgba(0.14, 0.008, 0.008, 1.0), low_k);
-    let tangerine_eddy = Color::rgba(1.00, 0.440, 0.035, 1.0)
-        .lerp(Color::rgba(1.00, 0.700, 0.120, 1.0), high_k);
+    let ruby_undertone = Color::rgba(0.50, 0.055, 0.012, 1.0)
+        .lerp(Color::rgba(0.18, 0.006, 0.006, 1.0), low_k)
+        .lerp(Color::rgba(0.88, 0.560, 0.035, 1.0), high_k);
+    let tangerine_eddy = Color::rgba(1.00, 0.540, 0.055, 1.0)
+        .lerp(Color::rgba(0.86, 0.055, 0.012, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.880, 0.240, 1.0), high_k);
     core = core.lerp(
         ruby_undertone,
-        ((1.0 - swirl) * 0.22 * (1.0 - 0.25 * high_k)).clamp(0.0, 0.24),
+        ((1.0 - swirl) * 0.18 * (1.0 - 0.25 * high_k)).clamp(0.0, 0.20),
     );
     core = core.lerp(
         tangerine_eddy,
-        ((swirl - 0.48) * 0.46 * (1.0 - 0.25 * low_k)).clamp(0.0, 0.25),
+        ((swirl - 0.46) * 0.48).clamp(0.0, 0.26),
     );
 
-    let dark_garnet = Color::rgba(0.22, 0.018, 0.006, 1.0)
-        .lerp(Color::rgba(0.06, 0.005, 0.003, 1.0), low_k);
-    let veil_strength = (0.26 + (0.58 - 0.26) * low_k) * (1.0 - high_k) + 0.20 * high_k;
-    core = core.lerp(dark_garnet, (smoke_veil * veil_strength).clamp(0.0, 0.60));
+    let dark_garnet = Color::rgba(0.28, 0.036, 0.005, 1.0)
+        .lerp(Color::rgba(0.06, 0.003, 0.003, 1.0), low_k)
+        .lerp(Color::rgba(0.68, 0.360, 0.018, 1.0), high_k);
+    let veil_strength = (0.32 + (0.56 - 0.32) * low_k) * (1.0 - high_k) + 0.26 * high_k;
+    core = core.lerp(dark_garnet, (smoke_veil * veil_strength).clamp(0.0, 0.62));
 
-    let hl_exp = (1.05 + (1.32 - 1.05) * low_k) * (1.0 - high_k) + 0.96 * high_k;
-    let hl_gain = (0.92 + (0.90 - 0.92) * low_k) * (1.0 - high_k) + 1.00 * high_k;
+    let hl_exp = (1.08 + (1.12 - 1.08) * low_k) * (1.0 - high_k) + 0.88 * high_k;
+    let hl_gain = (0.90 + (0.98 - 0.90) * low_k) * (1.0 - high_k) + 1.00 * high_k;
     let hl = (highlight.clamp(0.0, 1.0).powf(hl_exp) * hl_gain).clamp(0.0, 1.0);
-    let hl_mid = Color::rgba(1.00, 0.72, 0.09, 1.0)
-        .lerp(Color::rgba(1.00, 0.56, 0.06, 1.0), low_k)
-        .lerp(Color::rgba(1.00, 0.78, 0.12, 1.0), high_k);
-    let hl_peak = Color::rgba(1.00, 0.92, 0.30, 1.0)
-        .lerp(Color::rgba(1.00, 0.86, 0.22, 1.0), low_k)
-        .lerp(Color::rgba(1.00, 0.98, 0.78, 1.0), high_k);
-    let hl_col = hl_mid.lerp(hl_peak, smoothstep_f32(0.28, 0.86, hl));
-    core = core.lerp(hl_col, (hl * (0.90 + 0.08 * high_k)).clamp(0.0, 0.98));
+    let hl_mid = Color::rgba(1.00, 0.78, 0.16, 1.0)
+        .lerp(Color::rgba(0.98, 0.11, 0.018, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.93, 0.36, 1.0), high_k);
+    let hl_peak = Color::rgba(1.00, 0.96, 0.64, 1.0)
+        .lerp(Color::rgba(1.00, 0.58, 0.060, 1.0), low_k)
+        .lerp(Color::rgba(1.00, 0.99, 0.82, 1.0), high_k);
+    let peak_lo = 0.26 + (0.58 - 0.26) * low_k;
+    let peak_hi = 0.84 + (0.92 - 0.84) * low_k;
+    let hl_col = hl_mid.lerp(hl_peak, smoothstep_f32(peak_lo, peak_hi, hl));
+    core = core.lerp(hl_col, (hl * (0.92 + 0.07 * high_k)).clamp(0.0, 0.99));
 
     let lum_scale = (0.98 + 0.02 * int_t)
-        * ((1.00 + (0.94 - 1.00) * low_k) * (1.0 - high_k) + 1.05 * high_k);
+        * ((1.00 + (0.96 - 1.00) * low_k) * (1.0 - high_k) + 1.05 * high_k);
     Color::rgba(
         (core.r * lum_scale).clamp(0.0, 1.0),
         (core.g * lum_scale).clamp(0.0, 1.0),
         (core.b * lum_scale).clamp(0.0, 1.0),
         1.0,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_flame_ribbon_branch(
+    lut: &FireSimulationLut,
+    x_local: f32,
+    x_phase: f32,
+    y_up: f32,
+    x_spine: f32,
+    w_left: f32,
+    w_right: f32,
+    h_norm: f32,
+    seed1: f32,
+    seed2: f32,
+    t_sec: f32,
+    compact_mode: bool,
+    tau_sum: &mut f32,
+    weighted_heat: &mut f32,
+    max_heat: &mut f32,
+    hl_accum: &mut f32,
+    fold_veil: &mut f32,
+    swirl_accum: &mut f32,
+) {
+    let w_avg = 0.5 * (w_left + w_right);
+    if w_avg <= 0.04 || h_norm >= 1.04 {
+        return;
+    }
+    let aa_half = if compact_mode { 0.52 } else { 0.62 };
+    let seg_lo = (x_spine - w_left).max(x_local - aa_half);
+    let seg_hi = (x_spine + w_right).min(x_local + aa_half);
+    let px_cov = ((seg_hi - seg_lo) / (2.0 * aa_half)).clamp(0.0, 1.0);
+    if px_cov <= 0.002 {
+        return;
+    }
+
+    let dx = x_local - x_spine;
+    let u = if dx < 0.0 {
+        (dx / w_left.max(0.28)).clamp(-1.0, 0.0)
+    } else {
+        (dx / w_right.max(0.28)).clamp(0.0, 1.0)
+    };
+    let abs_u = u.abs();
+
+    let crease_freq = if compact_mode { 0.34 } else { 0.145 };
+    let u_crease = 0.34
+        * lut.fast_sin(
+            y_up * crease_freq - t_sec * (8.8 + 2.4 * seed2) + seed1 * std::f32::consts::TAU,
+        );
+    let crease_d = u - u_crease;
+    let crease_ridge = (-crease_d * crease_d * 8.2).exp();
+
+    let up_stream = lut.sample_warped_fire(
+        (x_local + x_phase) * (if compact_mode { 0.055 } else { 0.032 }) + seed1 * 2.7,
+        y_up * (if compact_mode { 0.052 } else { 0.030 }) - t_sec * 3.15 + seed2 * 4.1,
+    );
+
+    let asym_side = if seed2 > 0.5 { 1.0 } else { -1.0 };
+    let limb_d = (abs_u - 0.56) / 0.24;
+    let limb_rim =
+        (-limb_d * limb_d).exp() * (0.62 + 0.38 * (u * asym_side + 0.35).clamp(0.0, 1.0));
+
+    let outer_sheath = smoothstep_f32(0.62, 0.98, abs_u);
+
+    let trough_d = u + 0.24 * asym_side;
+    let wide_enough = smoothstep_f32(
+        if compact_mode { 1.0 } else { 1.8 },
+        if compact_mode { 2.5 } else { 4.8 },
+        w_avg,
+    );
+    let hollow_trough = (-trough_d * trough_d * 5.0).exp()
+        * (1.0 - crease_ridge * 0.76)
+        * smoothstep_f32(0.05, 0.25, h_norm)
+        * wide_enough;
+
+    let sheet_thick = (1.08 + 0.52 * limb_rim + 0.56 * crease_ridge + 0.20 * (up_stream - 0.5)
+        - 0.28 * hollow_trough
+        - 0.22 * outer_sheath)
+        .clamp(0.52, 1.95);
+    let tip_atten = smoothstep_f32(1.04, 0.82, h_norm);
+    let tau_b = px_cov * sheet_thick * (0.55 + 0.85 * tip_atten);
+    if tau_b <= 0.002 {
+        return;
+    }
+
+    let h_clamped = h_norm.clamp(0.0, 1.0);
+    let vertical_heat =
+        0.86 + (0.36 - 0.86) * h_clamped.powf(1.18) + (up_stream - 0.5) * 0.18;
+    let heat_b = (vertical_heat + 0.20 * crease_ridge + 0.15 * limb_rim
+        - 0.34 * hollow_trough
+        - 0.22 * outer_sheath)
+        .clamp(0.12, 0.98);
+    let base_glint = (-y_up * if compact_mode { 0.45 } else { 0.14 }).exp() * 0.34;
+    let hl_b = ((0.60 * crease_ridge
+        + 0.44 * limb_rim
+        + 0.18 * smoothstep_f32(0.45, 0.85, up_stream)
+        + base_glint)
+        * (1.0 - 0.65 * hollow_trough)
+        * (1.0 - 0.84 * outer_sheath)
+        * smoothstep_f32(1.02, 0.24, h_clamped))
+    .clamp(0.0, 1.0);
+
+    *tau_sum += tau_b;
+    *weighted_heat += heat_b * tau_b;
+    *max_heat = max_heat.max(heat_b);
+    *hl_accum += hl_b * tau_b;
+    *fold_veil += (hollow_trough * 0.85 + outer_sheath * 0.22) * tau_b;
+    *swirl_accum +=
+        (0.5 * up_stream + 0.25 + 0.25 * lut.fast_sin(u * 2.2 + seed1 * std::f32::consts::TAU))
+            .clamp(0.0, 1.0)
+            * tau_b;
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn evaluate_dancing_flame_tongues(
+    lut: &FireSimulationLut,
+    px: f32,
+    cx: f32,
+    y_up: f32,
+    deck_half_w: f32,
+    max_flame_h: f32,
+    wide_shape: f32,
+    dist_t: f32,
+    bright_gain: f32,
+    glow_gain: f32,
+    fire_alpha_scale: f32,
+    wind: f32,
+    t_sec: f32,
+    icon_seed_x: i32,
+    icon_seed_y: i32,
+    compact_mode: bool,
+) -> (Color, f32) {
+    let max_smoke_pad = if compact_mode {
+        0.0
+    } else {
+        (max_flame_h * 0.44).clamp(0.0, 34.0)
+    };
+    if y_up < -0.5 || max_flame_h <= 0.25 || y_up > max_flame_h * 1.28 + max_smoke_pad + 2.0 {
+        return (Color::TRANSPARENT, 0.0);
+    }
+    let x_local = px - cx;
+    let icon_pitch = (deck_half_w * 0.64).clamp(12.5, 18.5);
+    let pitch = if compact_mode {
+        11.2
+    } else {
+        icon_pitch + (23.0 - icon_pitch) * wide_shape
+    };
+    if x_local.abs() > deck_half_w + pitch * 1.75 {
+        return (Color::TRANSPARENT, 0.0);
+    }
+
+    let base_col = (x_local / pitch + 0.5).floor() as i32;
+    let mut tau_sum = 0.0_f32;
+    let mut weighted_heat = 0.0_f32;
+    let mut max_heat = 0.0_f32;
+    let mut hl_accum = 0.0_f32;
+    let mut fold_veil = 0.0_f32;
+    let mut swirl_accum = 0.0_f32;
+    let mut smoke_tau = 0.0_f32;
+    let mut smoke_warm_acc = 0.0_f32;
+    let mut smoke_tex_acc = 0.0_f32;
+    let icon_phase = icon_seed_x as f32 * 0.17 + icon_seed_y as f32 * 0.31;
+    let x_phase = icon_seed_x as f32 * 17.3 + icon_seed_y as f32 * 9.7;
+    let y_pos = y_up.max(0.0);
+
+    for dk in -2..=2 {
+        let col = base_col + dk;
+        let seed1 = hash21(col * 13 + icon_seed_x, icon_seed_y + 7);
+        let seed2 = hash21(col * 29 + 19 + icon_seed_x, icon_seed_y + 43);
+        let seed3 = hash21(col * 47 + 71 + icon_seed_x, icon_seed_y + 109);
+
+        let wander = lut.fast_sin(t_sec * (0.90 + 0.55 * seed2) + seed3 * std::f32::consts::TAU)
+            * pitch
+            * 0.025;
+        let x0 = (col as f32 + (seed1 - 0.5) * 0.58) * pitch + wander;
+        let u_deck = x0.abs() / deck_half_w.max(3.5);
+        if u_deck > 1.06 {
+            continue;
+        }
+
+        let icon_crown =
+            (1.0 - u_deck * u_deck).clamp(0.0, 1.0).powf(0.38 + (0.82 - 0.38) * dist_t);
+        let bar_crown = smoothstep_f32(1.06, 0.84, u_deck);
+        let crown_env = icon_crown + (bar_crown - icon_crown) * wide_shape;
+        if crown_env <= 0.03 {
+            continue;
+        }
+
+        let macro_n = lut.sample_turbulence(
+            (x0 + x_phase) * 0.011 + icon_phase * 0.2,
+            -t_sec * 0.42 + seed3 * 0.4,
+        );
+        let macro_raw = 0.42 + 0.92 * smoothstep_f32(0.18, 0.82, macro_n);
+        let macro_surge = 1.0 + (macro_raw - 1.0) * (wide_shape * 0.85 + 0.15);
+
+        let lick_rate = 1.50 + 0.85 * seed2;
+        let lick_t = (t_sec * lick_rate + seed3).rem_euclid(1.0);
+        let lick_climb = smoothstep_f32(0.0, 0.76, lick_t) - 0.78 * smoothstep_f32(0.76, 1.0, lick_t);
+        let up_buoy =
+            lut.sample_turbulence((x0 + x_phase) * 0.022 + seed1 * 3.1, -t_sec * 1.55 + seed2 * 5.3);
+
+        let h_variety = (0.44 + 0.62 * seed2) * macro_surge;
+        let h_pulse = 0.74 + 0.28 * lick_climb + 0.20 * up_buoy;
+        let raw_h_fac = h_variety * h_pulse;
+        let hero_weight = (1.0 - wide_shape) * (-((col * col) as f32) * 1.35).exp();
+        let hero_lick = (t_sec * 1.65 + icon_phase * 0.37).rem_euclid(1.0);
+        let hero_pulse = 0.88
+            + 0.20 * (smoothstep_f32(0.0, 0.75, hero_lick) - 0.75 * smoothstep_f32(0.75, 1.0, hero_lick));
+        let col_h_fac = (raw_h_fac
+            + (raw_h_fac.max(hero_pulse) - raw_h_fac) * (hero_weight * 0.86))
+            .clamp(0.20, 1.22);
+        let h_col = max_flame_h * crown_env * col_h_fac;
+
+        let h_scale = ((h_col - 8.0) / 62.0).clamp(0.0, 1.0);
+        let max_h_scale = ((max_flame_h - 10.0) / 82.0).clamp(0.0, 1.0);
+        let col_smoke_gain = if compact_mode {
+            0.0
+        } else {
+            h_scale.powf(1.05) * (0.42 + 0.58 * max_h_scale)
+        };
+        let col_smoke_len = if col_smoke_gain > 0.01 {
+            (0.30 + 0.70 * col_smoke_gain) * (h_col * 0.44).clamp(4.0, 34.0)
+        } else {
+            0.0
+        };
+        if h_col <= 0.30 || y_up > h_col * 1.24 + col_smoke_len + 1.2 {
+            continue;
+        }
+
+        let h_norm = y_pos / h_col;
+        let entrain = -x0 * (0.24 * (1.0 - wide_shape)) * h_norm.clamp(0.0, 1.15);
+
+        let h_grow = h_norm.clamp(0.0, 1.25).powf(0.88);
+        let static_curve = lut.fast_sin(
+            y_up * (if compact_mode { 0.17 } else { 0.072 }) + seed3 * std::f32::consts::TAU,
+        ) * pitch
+            * (if compact_mode { 0.13 } else { 0.19 })
+            * h_grow;
+        let wf1 = (if compact_mode { 0.34 } else { 0.155 }) * (0.86 + 0.32 * seed1);
+        let wf2 = (if compact_mode { 0.62 } else { 0.285 }) * (0.86 + 0.32 * seed2);
+        let ws1 = 9.4 + 3.0 * seed2;
+        let ws2 = 15.8 + 4.4 * seed3;
+        let s_amp = pitch * (if compact_mode { 0.075 } else { 0.105 }) * h_grow;
+        let s_wave = (lut.fast_sin(y_up * wf1 - t_sec * ws1 + seed3 * std::f32::consts::TAU) * 0.66
+            + lut.fast_sin(y_up * wf2 - t_sec * ws2 + seed1 * std::f32::consts::TAU) * 0.34)
+            * s_amp;
+        let curl_n = lut.sample_warped_fire(
+            (x0 + x_phase) * (if compact_mode { 0.050 } else { 0.025 }) + seed1 * 3.7,
+            y_up * (if compact_mode { 0.055 } else { 0.028 }) - t_sec * 3.10 + seed2 * 5.1,
+        ) - 0.5;
+        let fluid_curl = curl_n
+            * pitch
+            * (if compact_mode { 0.14 } else { 0.18 })
+            * h_norm.clamp(0.0, 1.2).powf(0.78);
+        let wind_shift = wind * y_up * if compact_mode { 0.20 } else { 0.45 };
+        let x_spine = x0 + entrain + static_curve + s_wave + fluid_curl + wind_shift;
+
+        let skirt_h = (h_col * 0.25).clamp(
+            if compact_mode { 1.0 } else { 2.4 },
+            if compact_mode { 3.8 } else { 14.5 },
+        );
+        let base_skirt =
+            pitch * 0.60 * (-y_pos / skirt_h).exp() * smoothstep_f32(1.06, 0.85, u_deck);
+        let stem_w0 = pitch * (0.34 + 0.13 * seed3) * (0.68 + 0.32 * col_h_fac).clamp(0.58, 1.12);
+        let belly_taper = (1.0 - h_norm.clamp(0.0, 1.0).powf(1.26))
+            .clamp(0.0, 1.0)
+            .powf(0.80);
+
+        let lobe_env = smoothstep_f32(0.05, 0.40, h_norm) * smoothstep_f32(1.0, 0.70, h_norm);
+        let bolus_phase = y_up * (wf1 * 1.08) - t_sec * (ws1 * 1.15) + seed2 * std::f32::consts::TAU;
+        let up_pinch = lut.sample_warped_fire(
+            (x0 + x_phase) * (if compact_mode { 0.055 } else { 0.030 }) + seed2 * 3.9,
+            y_up * (if compact_mode { 0.060 } else { 0.032 }) - t_sec * 3.30 + seed3 * 2.7,
+        ) - 0.5;
+        let curl_l = 1.0 + (0.28 * lut.fast_sin(bolus_phase) + 0.24 * up_pinch) * lobe_env;
+        let curl_r = 1.0 + (0.28 * lut.fast_sin(bolus_phase + 2.25) - 0.20 * up_pinch) * lobe_env;
+        let vis_gate = smoothstep_f32(0.0, 0.55, h_col);
+        let w_left = (base_skirt + stem_w0 * belly_taper * curl_l) * vis_gate;
+        let w_right = (base_skirt + stem_w0 * belly_taper * curl_r) * vis_gate;
+
+        accumulate_flame_ribbon_branch(
+            lut,
+            x_local,
+            x_phase,
+            y_pos,
+            x_spine,
+            w_left,
+            w_right,
+            h_norm,
+            seed1,
+            seed2,
+            t_sec,
+            compact_mode,
+            &mut tau_sum,
+            &mut weighted_heat,
+            &mut max_heat,
+            &mut hl_accum,
+            &mut fold_veil,
+            &mut swirl_accum,
+        );
+
+        if !compact_mode && seed2 > 0.32 && h_col > 15.0 && h_norm > 0.18 && h_norm < 1.05 {
+            let fork_cycle = (t_sec * (1.75 + 0.70 * seed3) + seed1).rem_euclid(1.0);
+            let fork_climb = 0.80
+                + 0.24
+                    * (smoothstep_f32(0.0, 0.74, fork_cycle)
+                        - 0.75 * smoothstep_f32(0.74, 1.0, fork_cycle));
+            let fork_h = h_col * (0.68 + 0.22 * seed3) * fork_climb;
+            let h_fork_norm = y_pos / fork_h.max(1.0);
+            if h_fork_norm < 1.03 {
+                let fork_dir = if seed1 > 0.5 { 1.0 } else { -1.0 };
+                let fork_open = ((h_norm - 0.18) / 0.72).clamp(0.0, 1.15).powf(1.08);
+                let fork_ripple = 0.88
+                    + 0.14
+                        * lut.fast_sin(
+                            y_up * 0.165 - t_sec * 10.4 + seed3 * std::f32::consts::TAU,
+                        );
+                let x_fork = x_spine
+                    + fork_dir * pitch * (0.23 + 0.15 * seed1) * fork_open * fork_ripple;
+                let fork_taper = (1.0 - h_fork_norm.clamp(0.0, 1.0).powf(1.22))
+                    .clamp(0.0, 1.0)
+                    .powf(0.84);
+                let w_fork = stem_w0 * 0.56 * fork_taper * smoothstep_f32(0.18, 0.34, h_norm);
+                accumulate_flame_ribbon_branch(
+                    lut,
+                    x_local,
+                    x_phase,
+                    y_pos,
+                    x_fork,
+                    w_fork,
+                    w_fork * 0.92,
+                    h_fork_norm,
+                    seed3,
+                    seed1,
+                    t_sec,
+                    compact_mode,
+                    &mut tau_sum,
+                    &mut weighted_heat,
+                    &mut max_heat,
+                    &mut hl_accum,
+                    &mut fold_veil,
+                    &mut swirl_accum,
+                );
+            }
+        }
+
+        if !compact_mode && seed1 > 0.36 && h_col > 18.0 {
+            let puff_t = (t_sec * lick_rate + seed3 + 0.24).rem_euclid(1.0);
+            let wisp_center_h = 0.90 + 0.32 * puff_t;
+            let wisp_ry = 0.10 * (1.0 - 0.52 * puff_t);
+            let dh_wisp = (h_norm - wisp_center_h) / wisp_ry.max(0.02);
+            if dh_wisp.abs() < 1.0 {
+                let wisp_env = (puff_t * std::f32::consts::PI).sin();
+                let v_shape =
+                    (1.0 - dh_wisp * dh_wisp).max(0.0).sqrt() * (1.0 - 0.38 * dh_wisp);
+                let w_wisp = stem_w0 * 0.36 * v_shape * wisp_env;
+                let x_wisp = x_spine
+                    + lut.fast_sin(puff_t * 3.2 + seed1 * std::f32::consts::TAU) * pitch * 0.045;
+                accumulate_flame_ribbon_branch(
+                    lut,
+                    x_local,
+                    x_phase,
+                    y_pos,
+                    x_wisp,
+                    w_wisp,
+                    w_wisp,
+                    0.76 + 0.22 * ((dh_wisp + 1.0) * 0.5).clamp(0.0, 1.0),
+                    seed2,
+                    seed3,
+                    t_sec,
+                    compact_mode,
+                    &mut tau_sum,
+                    &mut weighted_heat,
+                    &mut max_heat,
+                    &mut hl_accum,
+                    &mut fold_veil,
+                    &mut swirl_accum,
+                );
+            }
+        }
+
+        if col_smoke_gain > 0.01 && y_pos > h_col * 0.68 {
+            let smoke_span_y = (h_col * 0.32 + col_smoke_len).max(4.0);
+            let smoke_u = (y_pos - h_col * 0.68) / smoke_span_y;
+            if smoke_u > 0.0 && smoke_u < 1.0 {
+                let s_wave_smoke =
+                    lut.fast_sin(y_pos * 0.11 - t_sec * 4.6 + seed2 * std::f32::consts::TAU)
+                        * pitch
+                        * 0.15
+                        * smoke_u;
+                let s_curl = (lut.sample_warped_fire(
+                    (x0 + x_phase) * 0.026 + seed3 * 3.1,
+                    y_pos * 0.030 - t_sec * 2.35 + seed1 * 4.7,
+                ) - 0.5)
+                    * pitch
+                    * 0.36
+                    * smoke_u
+                    + s_wave_smoke;
+                let x_smoke = x_spine + s_curl;
+                let deck_taper = 1.0 + (0.52 - 1.0) * smoothstep_f32(0.60, 1.0, u_deck);
+                let w_smoke = pitch * (0.14 + 0.32 * smoke_u.powf(0.85)) * deck_taper;
+                let signed_dx = (x_local - x_smoke) / w_smoke.max(0.75);
+                let dx_s = signed_dx.abs();
+                if dx_s < 1.0 {
+                    let radial_s = (1.0 - dx_s * dx_s).powf(1.35);
+                    let sn1 = lut.sample_warped_fire(
+                        (x_local + x_phase) * 0.042 + seed1 * 2.9,
+                        y_pos * 0.036 - t_sec * 2.45 + seed2 * 3.3,
+                    );
+                    let sn2 = lut.sample_turbulence(
+                        (x_local + x_phase) * 0.082 - seed2 * 1.7,
+                        y_pos * 0.062 - t_sec * 3.10,
+                    );
+                    let fil_pos =
+                        0.34 * lut.fast_sin(y_pos * 0.14 - t_sec * 5.2 + seed1 * std::f32::consts::TAU);
+                    let fil_d = signed_dx - fil_pos;
+                    let filament = (-fil_d * fil_d * 5.5).exp();
+                    let wisp_tex = (smoothstep_f32(0.18, 0.78, sn1 * 0.62 + sn2 * 0.38) * 0.72
+                        + filament * 0.48)
+                        .clamp(0.0, 1.0);
+                    let top_quad_guard = 1.0 - smoothstep_f32(126.0, 149.0, y_pos);
+                    let vert_s = smoothstep_f32(0.0, 0.24, smoke_u)
+                        * (1.0 - smoke_u).powf(1.15)
+                        * top_quad_guard;
+                    let d_smoke = radial_s * (0.24 + 0.86 * wisp_tex) * vert_s * col_smoke_gain;
+                    smoke_tau += d_smoke;
+                    smoke_warm_acc += (1.0 - smoothstep_f32(0.05, 0.46, smoke_u)) * d_smoke;
+                    smoke_tex_acc += wisp_tex * d_smoke;
+                }
+            }
+        }
+    }
+
+    if tau_sum <= 0.003 && smoke_tau <= 0.003 {
+        return (Color::TRANSPARENT, 0.0);
+    }
+
+    let mut smoke_col = Color::TRANSPARENT;
+    let mut smoke_alpha = 0.0_f32;
+    if smoke_tau > 0.003 {
+        let inv_s = 1.0 / smoke_tau;
+        let s_warm = (smoke_warm_acc * inv_s).clamp(0.0, 1.0);
+        let s_tex = (smoke_tex_acc * inv_s).clamp(0.0, 1.0);
+        let ash_c = Color::rgba(0.42, 0.44, 0.50, 1.0)
+            .lerp(Color::rgba(0.74, 0.77, 0.83, 1.0), s_tex);
+        let lit_tip =
+            eval_complex_fire_palette(0.48, s_tex, 0.26, 0.10, bright_gain, glow_gain);
+        smoke_col = ash_c.lerp(lit_tip, s_warm * 0.46);
+        smoke_alpha = ((1.0 - (-smoke_tau * 1.85).exp()) * 0.44 * fire_alpha_scale).clamp(0.0, 0.38);
+    }
+
+    let mut flame_col = Color::TRANSPARENT;
+    let mut sheet_alpha = 0.0_f32;
+    if tau_sum > 0.003 {
+        let inv_tau = 1.0 / tau_sum;
+        let overlap_hot = ((tau_sum - 1.35) * 0.42).clamp(0.0, 0.42);
+        let blended_heat = weighted_heat * inv_tau + (max_heat - weighted_heat * inv_tau) * 0.52;
+        let final_heat = (blended_heat + overlap_hot * 0.26).clamp(0.10, 1.0);
+        let final_hl = (hl_accum * inv_tau + overlap_hot * 0.56).clamp(0.0, 1.0);
+        let final_veil = (fold_veil * inv_tau * (1.0 - overlap_hot * 1.2)).clamp(0.0, 0.88);
+        let final_swirl = (swirl_accum * inv_tau).clamp(0.0, 1.0);
+
+        flame_col = eval_complex_fire_palette(
+            final_heat,
+            final_swirl,
+            final_veil,
+            final_hl,
+            bright_gain,
+            glow_gain,
+        );
+        sheet_alpha = ((1.0 - (-tau_sum * 2.35).exp()) * fire_alpha_scale).clamp(0.0, 0.98);
+    }
+
+    let total_a = smoke_alpha * (1.0 - sheet_alpha) + sheet_alpha;
+    if total_a <= 0.002 {
+        return (Color::TRANSPARENT, 0.0);
+    }
+    let w_s = smoke_alpha * (1.0 - sheet_alpha) / total_a;
+    let w_f = sheet_alpha / total_a;
+    let out_col = Color::rgba(
+        (smoke_col.r * w_s + flame_col.r * w_f).clamp(0.0, 1.0),
+        (smoke_col.g * w_s + flame_col.g * w_f).clamp(0.0, 1.0),
+        (smoke_col.b * w_s + flame_col.b * w_f).clamp(0.0, 1.0),
+        1.0,
+    );
+    (out_col, total_a.clamp(0.0, 0.98))
 }
 
 /// Evaluates the foreground color and effective alpha `(fg_rgb, eff_alpha)` of an
@@ -1920,6 +2532,13 @@ pub fn evaluate_sdf_instance_foreground(
     let (material_id, border_effect) = unpack_material_and_border(inst.params[3]);
     let radius = if material_id == ShaderMaterialId::IconAtlas as u32 {
         inst.fill_color_end[0]
+    } else if material_id == ShaderMaterialId::GlobalFireflies as u32
+        || material_id == ShaderMaterialId::GlobalSnowflakes as u32
+        || material_id == ShaderMaterialId::GlobalSwallows as u32
+        || material_id == ShaderMaterialId::GlobalHearts as u32
+        || material_id == ShaderMaterialId::GlobalFrost as u32
+    {
+        0.0
     } else {
         inst.corner_radii[0]
     };
@@ -1952,7 +2571,7 @@ pub fn evaluate_sdf_instance_foreground(
     let mut c_max_y = inst.clip_rect[1] + inst.clip_rect[3];
     if clip_is_self && ext_halo {
         c_min_x -= 52.0;
-        c_min_y -= if rises_up { 128.0 } else { 52.0 };
+        c_min_y -= if rises_up { 156.0 } else { 52.0 };
         c_max_x += 52.0;
         c_max_y += 52.0;
     } else if clip_is_self && is_theme_ctrl_clip {
@@ -2063,7 +2682,8 @@ pub fn evaluate_sdf_instance_foreground(
     let ctrl_reach_mul = 0.018 + 0.830 * dist_t.powf(0.96);
     let fire_min_dist_vis = 0.20 + (1.00 - 0.20) * smoothstep_f32(0.0, 0.22, dist_t);
     let fire_int_t = ((glow_gain - 0.10) / 0.90).clamp(0.0, 1.0);
-    let fire_alpha_scale = (0.12 + (1.00 - 0.12) * fire_int_t.powf(0.86)) * fire_min_dist_vis;
+    let fire_int_curve = smoothstep_f32(0.0, 0.58, fire_int_t) * 0.78 + 0.22 * fire_int_t;
+    let fire_alpha_scale = (0.10 + (1.00 - 0.10) * fire_int_curve) * fire_min_dist_vis;
     let other_bright_mul = if bright_gain <= 0.50 {
         0.64 + (1.00 - 0.64) * ((bright_gain - 0.10) / 0.40).clamp(0.0, 1.0)
     } else {
@@ -2131,273 +2751,106 @@ pub fn evaluate_sdf_instance_foreground(
                     sh_alpha = combined.clamp(0.0, 1.0);
                 }
             }
-        } else if has_fire_border && dist < 124.0 {
+        } else if has_fire_border && dist < 152.0 {
             let lut = FireSimulationLut::global();
-            let icon_phase = inst.rect[0] * 0.031 + inst.rect[1] * 0.047;
-            let wind = ((px - pointer.x) * 0.0012).clamp(-0.14, 0.14);
-            let sway_scale = if is_theme_control_fire { 0.28 } else { 0.85 };
-            let spine_roll = lut.fast_sin(above_y * 0.078 - t_sec * 2.85 + icon_phase * 1.3)
-                * (above_y * 0.15).min(5.2)
-                * sway_scale;
-            let sway_px = (lut.fast_sin(t_sec * 1.05 - above_y * 0.038 + icon_phase)
-                * (above_y * 0.14).min(8.0)
-                + wind * above_y * 0.20)
-                * sway_scale
-                + spine_roll;
-
-            let aspect = inst.rect[2] / inst.rect[3].max(1.0);
-            let wide_shape = smoothstep_f32(1.45, 2.80, aspect);
-            let target_flame_h = if is_theme_control_fire {
-                (10.5 * ctrl_reach_mul).max(1.5)
+            let fire_reach_mul = 0.024 + 0.976 * dist_t.powf(0.84);
+            let ctrl_fire_mul = 0.016 + 0.940 * dist_t.powf(0.94);
+            let wind = 0.0_f32;
+            let (seed_x, seed_y) = if material_id == ShaderMaterialId::IconAtlas as u32 {
+                (
+                    (inst.corner_radii[0] * 4096.0 + 0.5).floor() as i32,
+                    (inst.corner_radii[1] * 4096.0 + 0.5).floor() as i32,
+                )
             } else {
-                (70.0 * reach_mul).max(3.5)
+                (
+                    (inst.rect[2] * 0.75 + 0.5).floor() as i32,
+                    (inst.rect[3] * 0.75 + inst.corner_radii[0].abs() * 3.0 + 0.5).floor() as i32,
+                )
             };
-            let h_frac = (above_y / target_flame_h).clamp(0.0, 1.30);
 
-            let h_clamped = h_frac.clamp(0.0, 1.0);
-            let belly = 1.0 + 0.18 * lut.fast_sin(h_clamped * 3.14159) * (1.0 - 0.55 * h_clamped);
-            let candle_taper = belly
-                * (1.0 - h_frac.clamp(0.0, 1.25).powf(1.15) * (0.56 + (0.86 - 0.56) * dist_t))
-                    .clamp(0.08, 1.0)
-                    .powf(0.84);
-            let icon_base_span = half_w * (0.76 + (0.54 - 0.76) * dist_t);
-            let x_rel_center = ((px + sway_px) - cx).abs();
-            let icon_local_span =
-                (icon_base_span * candle_taper).max(2.0) + 4.0 * candle_taper + 1.4;
-            let arch_u = (x_rel_center / icon_local_span).clamp(0.0, 1.0);
-            let icon_col_mask =
-                (arch_u * std::f32::consts::FRAC_PI_2).cos().max(0.0).powf(1.25 + (1.85 - 1.25) * dist_t);
-
-            let bar_inset_span = (half_w - (inst.rect[3] * 0.36).min(14.0)).max(4.0)
-                * (1.0 + (0.82 - 1.0) * (h_frac * 0.6));
-            let dx_bar = (x_rel_center - bar_inset_span).max(0.0);
-            let bar_end_mask =
-                (1.0 - dx_bar / if is_theme_control_fire { 5.0 } else { 9.0 }).clamp(0.0, 1.0);
-            let bar_clusters = 0.62
-                + 0.38
-                    * lut.fast_cos(
-                        (px + sway_px * 0.5 - cx) * 0.14
-                            + lut.fast_sin(t_sec * 0.85 + icon_phase) * 0.7,
-                    );
-            let bar_col_mask =
-                bar_end_mask * (1.0 + (bar_clusters - 1.0) * (h_frac * 1.2).clamp(0.0, 1.0));
-            let col_mask = icon_col_mask + (bar_col_mask - icon_col_mask) * wide_shape;
-
-            let smoke_sway = sway_px * 1.15
-                + lut.fast_sin(t_sec * 0.58 - above_y * 0.026 + icon_phase * 1.7)
-                    * (above_y * 0.12).min(7.5)
-                    * sway_scale;
-            let icon_smoke_span =
-                (icon_base_span * (0.85 + (0.45 - 0.85) * (h_frac * 0.75).clamp(0.0, 1.0)))
-                    .max(4.5);
-            let smoke_span =
-                icon_smoke_span + (bar_inset_span * 0.92 - icon_smoke_span) * wide_shape;
-            let dx_smoke = (((px + smoke_sway) - cx).abs() - smoke_span).max(0.0);
-            let smoke_col = (1.0 - dx_smoke / if is_theme_control_fire { 6.0 } else { 12.0 })
-                .clamp(0.0, 1.0);
-            let smoke_top = (1.0 - smoothstep_f32(-0.04, 0.22, raw_uv_y)) * smoke_col;
-
-            let top_face = 1.0 - smoothstep_f32(-0.02, 0.22, raw_uv_y);
-            let upper_side_lick = (1.0 - smoothstep_f32(0.16, 0.68, raw_uv_y)) * (1.0 - top_face);
-            let top_boost = top_face * col_mask;
-            let base_up = if is_theme_control_fire {
-                (0.55 + 0.85 * upper_side_lick + 9.8 * top_boost) * ctrl_reach_mul
-            } else if material_id == ShaderMaterialId::ProceduralFire as u32 {
-                (2.2 + 2.2 * upper_side_lick + 70.0 * top_boost) * reach_mul
+            let rim_reach = (if is_theme_control_fire {
+                1.35 * ctrl_fire_mul
             } else {
-                (1.8 + 2.0 * upper_side_lick + 68.5 * top_boost) * reach_mul
-            };
-            let flame_reach = base_up * (0.92 + 0.08 * fire_int_t);
-            let raw_smoke_reach = if is_theme_control_fire {
-                (1.2 + 14.5 * smoke_top) * ctrl_reach_mul
-            } else {
-                (4.0 + 94.0 * smoke_top) * reach_mul
-            };
-            let smoke_reach = (raw_smoke_reach * (0.90 + 0.10 * fire_int_t)).min(
-                if is_theme_control_fire { 26.0 } else { 112.0 },
-            );
-
-            let fnx = (px - inst.rect[0] + sway_px * 0.35) * 0.020
-                + wind * 0.26 * top_boost
-                + icon_phase * 0.15;
-            let fny = (py - inst.rect[1]) * 0.011 + t_sec * 0.46;
-            let broad_turb = lut.sample_turbulence(fnx, fny);
-            let gentle_warp = lut.sample_warped_fire(fnx * 0.68, fny * 0.68);
-            let glow_shape = smoothstep_f32(0.18, 0.84, broad_turb * 0.54 + gentle_warp * 0.46);
-            let glow_reach = flame_reach * (0.72 + 0.24 * glow_shape);
-
-            if dist < smoke_reach {
-                let snx = (px - inst.rect[0] + smoke_sway * 0.38) * 0.017 + icon_phase * 0.23;
-                let sny = (py - inst.rect[1]) * 0.010 + t_sec * 0.32;
-                let smoke_n = smoothstep_f32(
-                    0.16,
-                    0.76,
-                    lut.sample_turbulence(snx, sny) * 0.64
-                        + lut.sample_warped_fire(snx * 0.62 + 1.7, sny * 0.62) * 0.36,
+                2.85 * fire_reach_mul
+            }) * (0.85 + 0.15 * fire_int_t);
+            if dist < rim_reach && rim_reach > 0.25 {
+                let rim_falloff = (1.0 - dist / rim_reach).clamp(0.0, 1.0).powf(1.65);
+                let top_bias = 1.0 - smoothstep_f32(-0.05, 0.55, raw_uv_y);
+                let r_turb = lut.sample_turbulence(
+                    (px - inst.rect[0]) * 0.032 + seed_x as f32 * 0.7,
+                    (py - inst.rect[1]) * 0.032 + t_sec * 0.95 + seed_y as f32 * 0.7,
                 );
-                let max_s_cap = if is_theme_control_fire { 26.5 } else { 116.0 };
-                let local_smoke_reach = (smoke_reach * (0.82 + 0.22 * smoke_n)).min(max_s_cap);
-                if dist < local_smoke_reach {
-                    let smoke_emerge = smoothstep_f32(0.16, 0.58, dist / flame_reach.max(1.0))
-                        * (0.15 + 0.85 * smoke_top);
-                    let s_falloff = (1.0 - dist / local_smoke_reach.max(1e-3))
-                        .clamp(0.0, 1.0)
-                        .powf(1.35);
-                    let top_guard = if is_theme_control_fire {
-                        1.0 - smoothstep_f32(18.0, 26.5, dist)
-                    } else {
-                        1.0 - smoothstep_f32(82.0, 116.0, dist)
-                    };
-                    let smoke_scale = if is_theme_control_fire { 0.50 } else { 0.88 };
-                    let smoke_a = ((0.26 + 0.74 * smoke_n)
-                        * s_falloff
-                        * top_guard
-                        * smoke_emerge
-                        * smoke_scale
-                        * fire_alpha_scale)
-                        .clamp(0.0, 0.78);
-                    if smoke_a > 0.005 {
-                        let ember_lit = (1.0
-                            - (dist - glow_reach * 0.52).max(0.0)
-                                / (flame_reach * 0.65).max(6.0))
-                        .clamp(0.0, 1.0);
-                        let ash_c = Color::rgba(0.24, 0.22, 0.26, 1.0)
-                            .lerp(Color::rgba(0.54, 0.52, 0.57, 1.0), smoke_n);
-                        let ember_tint = eval_complex_fire_palette(
-                            0.64, smoke_n, 0.15, 0.18, bright_gain, glow_gain,
-                        );
-                        let smoke_c = ash_c.lerp(ember_tint, ember_lit * ember_lit * 0.56);
-                        let combined_s = sh_alpha * (1.0 - smoke_a) + smoke_a;
-                        sh_col =
-                            sh_col.lerp(smoke_c, (smoke_a / combined_s.max(1e-4)).clamp(0.0, 1.0));
-                        sh_alpha = combined_s.clamp(0.0, 1.0);
-                    }
-                }
-            }
-
-            if dist < glow_reach {
-                let glow_falloff = (1.0 - (dist / glow_reach.max(1e-3)))
-                    .clamp(0.0, 1.0)
-                    .powf(1.55);
-                let glow_c = eval_complex_fire_palette(
-                    glow_falloff * (0.44 + 0.36 * glow_shape),
-                    broad_turb,
-                    0.22 * (1.0 - glow_falloff),
-                    0.0,
+                let rim_c = eval_complex_fire_palette(
+                    0.38 + 0.34 * rim_falloff + 0.18 * top_bias,
+                    r_turb,
+                    0.12 * (1.0 - rim_falloff),
+                    rim_falloff * (0.22 + 0.38 * top_bias),
                     bright_gain,
                     glow_gain,
                 );
-                let glow_a = (glow_falloff * 0.46 * fire_alpha_scale).clamp(0.0, 0.54);
-                if glow_a > 0.004 {
-                    let combined_g = sh_alpha * (1.0 - glow_a) + glow_a;
-                    sh_col = sh_col.lerp(glow_c, (glow_a / combined_g.max(1e-4)).clamp(0.0, 1.0));
-                    sh_alpha = combined_g.clamp(0.0, 1.0);
+                let rim_a =
+                    (rim_falloff * (0.34 + 0.30 * top_bias) * fire_alpha_scale).clamp(0.0, 0.68);
+                if rim_a > 0.004 {
+                    let combined_r = sh_alpha * (1.0 - rim_a) + rim_a;
+                    sh_col = sh_col.lerp(rim_c, (rim_a / combined_r.max(1e-4)).clamp(0.0, 1.0));
+                    sh_alpha = combined_r.clamp(0.0, 1.0);
                 }
             }
 
-            let max_tongue_bound = flame_reach * 1.18;
-            if dist < max_tongue_bound && flame_reach > 0.35 {
-                let norm_d = (dist / flame_reach.max(0.6)).clamp(0.0, 1.25);
-                let edge_accel = smoothstep_f32(0.02, 0.55, norm_d);
-                let side_damp = 0.25 + 0.75 * top_face;
-                let whip_amp = (if is_theme_control_fire {
-                    0.9 + (above_y * 0.13).min(2.8)
+            let raw_r = if material_id == ShaderMaterialId::IconAtlas as u32 {
+                inst.fill_color_end[0].abs()
+            } else {
+                inst.corner_radii[0].abs().max(inst.corner_radii[1].abs())
+            };
+            let (shape_half_w, shape_icon_deck) = eval_shape_flame_spans(inst.rect, raw_r, p);
+            let side_limit = if p >= 5.5 {
+                (shape_half_w - 0.8).max(4.0)
+            } else {
+                shape_half_w + 1.0
+            };
+            let side_excess = ((px - cx).abs() - side_limit).max(0.0);
+            let side_guard = (1.0 - side_excess / 2.2).clamp(0.0, 1.0);
+            if side_guard > 0.002 && py <= cy + 2.0 {
+                let aspect = inst.rect[2] / inst.rect[3].max(1.0);
+                let wide_shape = smoothstep_f32(1.35, 2.50, aspect);
+                let r_top = raw_r.clamp(1.0, half_w.min(inst.rect[3] * 0.5));
+                let bar_deck = (shape_half_w - (r_top * 0.76).min(18.0)).max(4.0);
+                let deck_half_w = shape_icon_deck + (bar_deck - shape_icon_deck) * wide_shape;
+
+                let y_surf = eval_shape_top_y(px, inst.rect, raw_r, p);
+                let seam_sink = if p >= 5.5 { 0.65 } else { 0.30 };
+                let y_up = (y_surf + seam_sink) - py;
+
+                let max_flame_h = (if is_theme_control_fire {
+                    17.5 * ctrl_fire_mul
                 } else {
-                    2.2 + (above_y * 0.17).min(8.5)
-                }) * side_damp;
-                let tip_whip = (lut.fast_sin(
-                    t_sec * 3.80 - (cy - py) * 0.085 + px * 0.052 + icon_phase,
-                ) * 0.62
-                    + lut.fast_sin(
-                        t_sec * 5.70 - (cy - py) * 0.135 - px * 0.037 + icon_phase * 1.9,
-                    ) * 0.38)
-                    * whip_amp
-                    * edge_accel;
+                    110.0 * fire_reach_mul
+                }) * (0.92 + 0.08 * fire_int_t);
 
-                let freq_scale = if is_theme_control_fire { 1.45 } else { 1.0 };
-                let tnx1 = (px - inst.rect[0] + sway_px * 0.32 + tip_whip * 0.52)
-                    * (0.046 * freq_scale)
-                    + wind * 0.22 * top_boost
-                    + icon_phase * 0.31;
-                let tny1 = (py - inst.rect[1]) * (0.021 * freq_scale) + t_sec * 2.10;
-                let n_tongue = lut.sample_warped_fire(tnx1, tny1);
-
-                let tnx2 =
-                    (px - inst.rect[0] - tip_whip * 0.78) * (0.082 * freq_scale) - icon_phase * 0.47;
-                let tny2 = (py - inst.rect[1]) * (0.040 * freq_scale) + t_sec * 3.50;
-                let n_edge = lut.sample_warped_fire(tnx2, tny2);
-
-                let ridge1 = 1.0 - (2.0 * n_tongue - 1.0).abs();
-                let ridge2 = 1.0 - (2.0 * n_edge - 1.0).abs();
-                let ang = (py - cy).atan2(px - cx);
-                let u_perim = (px + sway_px * 0.36 - cx) / (half_w * 0.75).max(8.0);
-                let perim_tongues = 0.50
-                    + 0.25
-                        * lut.fast_cos(
-                            u_perim * 3.2
-                                + lut.fast_sin(t_sec * 2.20 - above_y * 0.05 + icon_phase) * 1.1,
-                        )
-                    + 0.15 * lut.fast_cos(u_perim * 7.4 - ang * 4.0 - t_sec * 3.30 + icon_phase * 2.3)
-                    + 0.10 * lut.fast_sin(ang * 8.0 + t_sec * 4.60 - icon_phase * 1.4);
-
-                let raw_tongue =
-                    n_tongue * 0.36 + ridge1 * 0.30 + n_edge * 0.14 + perim_tongues * 0.28;
-                let sculpted = ((raw_tongue - 0.20) / 0.68).clamp(0.0, 1.0).powf(1.48);
-                let tongue_reach = flame_reach * (0.12 + 1.02 * sculpted);
-
-                let serr_amp =
-                    (if is_theme_control_fire { 0.40 } else { 0.88 }) * (0.30 + 0.70 * top_face);
-                let serration_px = ((n_edge - 0.48) * (2.2 + 6.0 * edge_accel)
-                    + (ridge2 - 0.5) * 2.0 * edge_accel)
-                    * serr_amp;
-                let signed_outer_px = (tongue_reach - dist) + serration_px;
-                if signed_outer_px > 0.0 {
-                    let aa_span = (if is_theme_control_fire { 1.2 } else { 1.7 })
-                        + 0.8 * norm_d.clamp(0.0, 1.0);
-                    let outer_aa = smoothstep_f32(0.0, aa_span, signed_outer_px);
-
-                    let n_swirl =
-                        lut.sample_turbulence(tnx1 * 0.72 + 3.1, tny1 * 0.68 - t_sec * 0.48);
-                    let smoke_veil = smoothstep_f32(
-                        0.46,
-                        0.88,
-                        lut.sample_turbulence(tnx1 * 1.15 - 1.7, tny1 * 0.92 + 0.9),
-                    );
-                    let interior_depth =
-                        smoothstep_f32(0.0, (tongue_reach * 0.56).max(2.5), signed_outer_px);
-                    let body_heat = (0.22
-                        + 0.36 * (1.0 - interior_depth * 0.62)
-                        + 0.32 * ridge1
-                        + 0.14 * (n_swirl - 0.45))
-                        .clamp(0.08, 0.98);
-
-                    let filament_hl =
-                        (ridge1 * (0.50 + 0.50 * ridge2)).clamp(0.0, 1.0).powf(2.15) * 0.96;
-                    let crest_glint = (-(signed_outer_px - 1.0).max(0.0) * 0.38).exp()
-                        * (0.50 * ridge1 + 0.50 * n_edge).clamp(0.0, 1.0).powf(1.60)
-                        * (0.46 + 0.48 * norm_d.clamp(0.0, 1.0));
-                    let highlight = (filament_hl + crest_glint * 0.78).clamp(0.0, 1.0);
-
-                    let flame_c = eval_complex_fire_palette(
-                        body_heat, n_swirl, smoke_veil, highlight, bright_gain, glow_gain,
-                    );
-
-                    let fold_density =
-                        (0.60 + 0.40 * (0.54 * ridge1 + 0.46 * n_tongue) - 0.18 * smoke_veil)
-                            .clamp(0.24, 1.0);
-                    let shaped_density = fold_density.powf(0.86 + (0.56 - 0.86) * fire_int_t);
-                    let tongue_alpha = (outer_aa
-                        * shaped_density
-                        * (0.98 - 0.14 * norm_d.min(1.0))
-                        * 0.98
-                        * fire_alpha_scale)
-                        .clamp(0.0, 0.96);
-                    let combined_alpha = sh_alpha * (1.0 - tongue_alpha) + tongue_alpha;
-                    if combined_alpha > 1e-4 {
-                        sh_col =
-                            sh_col.lerp(flame_c, (tongue_alpha / combined_alpha).clamp(0.0, 1.0));
-                        sh_alpha = combined_alpha.clamp(0.0, 1.0);
-                    }
+                let (tongue_c, raw_tongue_a) = evaluate_dancing_flame_tongues(
+                    lut,
+                    px,
+                    cx,
+                    y_up,
+                    deck_half_w,
+                    max_flame_h,
+                    wide_shape,
+                    dist_t,
+                    bright_gain,
+                    glow_gain,
+                    fire_alpha_scale,
+                    wind,
+                    t_sec,
+                    seed_x,
+                    seed_y,
+                    is_theme_control_fire,
+                );
+                let tongue_a = raw_tongue_a * side_guard;
+                if tongue_a > 0.003 {
+                    let combined_t = sh_alpha * (1.0 - tongue_a) + tongue_a;
+                    sh_col =
+                        sh_col.lerp(tongue_c, (tongue_a / combined_t.max(1e-4)).clamp(0.0, 1.0));
+                    sh_alpha = combined_t.clamp(0.0, 1.0);
                 }
             }
         } else if (has_prismatic_border || material_id == ShaderMaterialId::ColorCyclingGlowbar as u32)
@@ -2524,42 +2977,85 @@ pub fn evaluate_sdf_instance_foreground(
         x if x == ShaderMaterialId::ProceduralFire as u32 => {
             let lut = FireSimulationLut::global();
             let wind = ((px - pointer.x) * 0.0012).clamp(-0.14, 0.14);
-            let nx = (px - inst.rect[0]) * 0.014 + wind * (1.0 - uv_y);
-            let ny = (py - inst.rect[1]) * 0.016 + t_sec * 0.42;
-            let turb = lut.sample_turbulence(nx, ny);
-            let warp = lut.sample_warped_fire(nx * 0.68, ny * 0.68);
-            let fbm = smoothstep_f32(0.16, 0.86, turb * 0.58 + warp * 0.42);
-            let ridge = 1.0 - (2.0 * warp - 1.0).abs();
-
-            let rim_t = (1.0 - (-dist * (1.0 / 22.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let rim_factor = rim_t * rim_t;
-            let hearth_factor = 0.28 + 0.72 * uv_y;
-            let body_heat =
-                (hearth_factor * (0.30 + fbm * 0.62) + rim_factor * 0.26).clamp(0.0, 0.94);
-            let smoke_n = lut.sample_turbulence(nx * 0.85 + 2.1, ny * 0.75 - t_sec * 0.10);
-            let hl = (ridge * fbm).clamp(0.0, 1.0).powf(2.3) * hearth_factor;
-            let fire_col = eval_complex_fire_palette(
-                body_heat,
-                turb,
-                smoke_n * (1.0 - uv_y) * 0.6,
-                hl,
-                bright_gain,
-                glow_gain,
-            );
-
-            let upper_smoke = smoothstep_f32(0.72, 0.06, uv_y) * (0.45 + 0.55 * smoke_n);
-            let smoke_base = Color::rgba(0.11, 0.08, 0.10, 1.0)
-                .lerp(Color::rgba(0.27, 0.24, 0.28, 1.0), smoke_n);
-            let ember_blend = (body_heat * (1.0 - upper_smoke * 0.48) * 0.92).clamp(0.14, 0.92);
-            let mut fire_fill = smoke_base.lerp(fire_col, ember_blend);
             if border_effect == BorderShaderEffect::FireBorder {
-                let edge_mix = (0.20 + 0.56 * rim_factor).clamp(0.0, 0.82);
-                let mut card_glass = fill.lerp(fire_fill, edge_mix * fire_alpha_scale);
-                card_glass.a = fill.a.max(rim_factor * 0.68 * fire_alpha_scale).clamp(0.06, 0.88);
+                let nx = (px - inst.rect[0]) * 0.016 + wind * (1.0 - uv_y);
+                let ny = (py - inst.rect[1]) * 0.018 + t_sec * 0.48;
+                let turb = lut.sample_turbulence(nx, ny);
+                let warp = lut.sample_warped_fire(nx * 0.70, ny * 0.70);
+                let ridge = 1.0 - (2.0 * warp - 1.0).abs();
+                let rim_t = (1.0 - (-dist * (1.0 / 20.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let rim_factor = rim_t * rim_t;
+                let body_heat =
+                    ((0.24 + 0.56 * uv_y) * (0.28 + 0.54 * turb) + rim_factor * 0.28).clamp(0.0, 0.90);
+                let hl = (ridge * rim_t).clamp(0.0, 1.0).powf(2.2) * 0.65;
+                let rim_ember = eval_complex_fire_palette(
+                    body_heat,
+                    turb,
+                    0.25 * (1.0 - rim_t),
+                    hl,
+                    bright_gain,
+                    glow_gain,
+                );
+                let edge_mix = (0.14 + 0.54 * rim_factor).clamp(0.0, 0.78);
+                let mut card_glass = fill.lerp(rim_ember, edge_mix * fire_alpha_scale);
+                card_glass.a = fill.a.max(rim_factor * 0.66 * fire_alpha_scale).clamp(0.06, 0.88);
                 fill = card_glass;
             } else {
-                fire_fill.a = fill.a.clamp(0.62, 0.85);
-                fill = fire_fill;
+                let y_from_bottom = ((inst.rect[1] + inst.rect[3]) - py).max(0.0);
+                let h_scale = (inst.rect[3] / 135.0).clamp(0.42, 4.20);
+                let scaled_px = cx + (px - cx) / h_scale;
+                let scaled_y = y_from_bottom / h_scale;
+                let scaled_deck = ((inst.rect[2] * 0.5) / h_scale - 4.0).max(8.0);
+                let sx = (inst.rect[0] * 0.25 + 0.5).floor() as i32;
+                let sy = (inst.rect[1] * 0.25 + 0.5).floor() as i32;
+
+                let hearth_glow = (-(1.0 - uv_y).clamp(0.0, 1.0) * 3.4).exp();
+                let base_obsidian = Color::rgba(0.035, 0.012, 0.014, 1.0)
+                    .lerp(Color::rgba(0.22, 0.045, 0.010, 1.0), hearth_glow * 0.75);
+
+                let (back_c, back_a) = evaluate_dancing_flame_tongues(
+                    lut,
+                    scaled_px + 8.5,
+                    cx,
+                    scaled_y,
+                    scaled_deck,
+                    104.0,
+                    1.0,
+                    0.75,
+                    (bright_gain - 0.16).max(0.10),
+                    glow_gain,
+                    0.78,
+                    wind,
+                    t_sec * 0.86 + 3.7,
+                    sx + 31,
+                    sy + 67,
+                    false,
+                );
+                let (front_c, front_a) = evaluate_dancing_flame_tongues(
+                    lut,
+                    scaled_px,
+                    cx,
+                    scaled_y,
+                    scaled_deck,
+                    92.0,
+                    1.0,
+                    0.65,
+                    bright_gain,
+                    glow_gain,
+                    0.98,
+                    wind,
+                    t_sec,
+                    sx,
+                    sy,
+                    false,
+                );
+                let mut comp = base_obsidian.lerp(back_c, back_a).lerp(front_c, front_a);
+                comp.a = if inst.rect[3] > 180.0 {
+                    fill.a.max(0.94).clamp(0.85, 1.0)
+                } else {
+                    (fill.a * 0.72).max(back_a.max(front_a)).clamp(0.58, 0.95)
+                };
+                fill = comp;
             }
         }
         x if x == ShaderMaterialId::WaterRipple as u32 => {
@@ -2815,7 +3311,13 @@ pub fn evaluate_sdf_instance_foreground(
             let uv_half_h = (0.5 * rh) / scale_ref;
             let uv0_x = (lx_p - 0.5 * rw) / scale_ref;
             let uv0_y = (0.5 * rh - ly_p) / scale_ref;
-            let t = t_sec * 0.23;
+            let (page_t_sec, page_seed) = if (inst.shadow_color[1] - ATMO_PAGE_MAGIC).abs() < 0.5 {
+                (inst.shadow_color[0], inst.shadow_color[2])
+            } else {
+                (t_sec, 0.0)
+            };
+            let t = page_t_sec * 0.23;
+            let seed_base = page_seed * 53.7;
 
             let rain_linear_hold_ramp = |u: f32| -> f32 {
                 let e = 0.08_f32;
@@ -2945,7 +3447,8 @@ pub fn evaluate_sdf_instance_foreground(
             };
             let dens = ((density_in - 0.10) / 0.90).clamp(0.0, 1.0);
 
-            let static_drops = |ux: f32, uy: f32| -> f32 {
+            let static_drops = |ux_raw: f32, uy: f32| -> f32 {
+                let ux = ux_raw + page_seed * 3.71;
                 let g1 = 44.0 / size_scale;
                 let thresh1 = 0.93 + (0.38 - 0.93) * dens;
                 let u1x = ux * g1;
@@ -3181,7 +3684,7 @@ pub fn evaluate_sdf_instance_foreground(
                     ux,
                     uy,
                     t_sz,
-                    0.0,
+                    seed_base,
                     6.4 / size_scale,
                     1.05 / size_scale,
                     0.98,
@@ -3192,7 +3695,7 @@ pub fn evaluate_sdf_instance_foreground(
                     ux,
                     uy,
                     t_sz * 1.16 + 7.3,
-                    37.0,
+                    37.0 + seed_base,
                     10.6 / size_scale,
                     1.45 / size_scale,
                     0.68,
@@ -3203,7 +3706,7 @@ pub fn evaluate_sdf_instance_foreground(
                     ux,
                     uy,
                     t_sz * 1.28 + 19.1,
-                    83.0,
+                    83.0 + seed_base,
                     4.6 / size_scale,
                     0.85 / size_scale,
                     1.16,
@@ -3214,7 +3717,7 @@ pub fn evaluate_sdf_instance_foreground(
                     ux,
                     uy,
                     t_sz * 0.72 + 31.7,
-                    137.0,
+                    137.0 + seed_base,
                     15.2 / size_scale,
                     2.05 / size_scale,
                     0.54,
@@ -3326,110 +3829,297 @@ pub fn evaluate_sdf_instance_foreground(
         }
         x if x == ShaderMaterialId::GlobalFog as u32 => {
             let lut = FireSimulationLut::global();
+            let (eff_t, page_seed) = if (inst.shadow_color[1] - ATMO_PAGE_MAGIC).abs() < 0.5 {
+                (inst.shadow_color[0], inst.shadow_color[2])
+            } else {
+                let spd = if inst.shadow_color[3] > 0.01 {
+                    inst.shadow_color[3]
+                } else {
+                    1.0
+                };
+                (t_sec * spd, 0.0)
+            };
+            let eff_int = start_c.a.clamp(0.12, 1.0);
+            let int_t = ((eff_int - 0.15) / 0.85).clamp(0.0, 1.0);
             let density_in = if end_c.a > 1.5 { end_c.r.clamp(0.0, 1.0) } else { 0.65 };
-            let irreg = if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.70 };
+            let wind_amt = if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.70 };
             let sc = if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.40, 2.00) } else { 1.0 };
             let dens = ((density_in - 0.10) / 0.90).clamp(0.0, 1.0);
-            let lx_p = (px - inst.rect[0]) / sc;
-            let ly_p = (py - inst.rect[1]) / sc;
-            let bank1 = lut.sample_warped_fire(lx_p * 0.0034 - t_sec * 0.048, ly_p * 0.0044 + t_sec * 0.014);
-            let bank2 = lut.sample_turbulence(lx_p * 0.0062 + t_sec * 0.034, ly_p * 0.0070 - t_sec * 0.012);
+
+            let px1 = page_seed * 2.399 + 0.65;
+            let px2 = page_seed * 1.173 + 2.10;
+            let px3 = page_seed * 3.110 + 0.30;
+            let py1 = page_seed * 1.847 + 1.95;
+            let py2 = page_seed * 2.913 + 0.40;
+            let py3 = page_seed * 1.530 + 2.60;
+
+            let slow_vx = 0.72 * (0.131 * eff_t + px1).cos() + 0.36 * (0.293 * eff_t + px2).cos();
+            let slow_vy = 0.72 * (0.107 * eff_t + py1).sin() + 0.36 * (0.241 * eff_t + py2).cos();
+            let wind_speed = 0.065 + (1.15 - 0.065) * wind_amt.powf(0.85);
+            let disp_x = wind_speed
+                * ((0.72 / 0.131) * (0.131 * eff_t + px1).sin()
+                    + (0.36 / 0.293) * (0.293 * eff_t + px2).sin()
+                    + (0.18 * wind_amt / 0.710) * (0.710 * eff_t + px3).sin());
+            let disp_y = wind_speed
+                * (-(0.72 / 0.107) * (0.107 * eff_t + py1).cos()
+                    + (0.36 / 0.241) * (0.241 * eff_t + py2).sin()
+                    - (0.18 * wind_amt / 0.630) * (0.630 * eff_t + py3).cos());
+
+            let slow_len = (slow_vx * slow_vx + slow_vy * slow_vy).sqrt().max(0.45);
+            let wx = slow_vx / slow_len;
+            let wy = slow_vy / slow_len;
+            let wpx = -wy;
+            let wpy = wx;
+            let cpx_x = ((px - inst.rect[0]) - 0.5 * inst.rect[2].max(1.0)) / sc;
+            let cpx_y = ((py - inst.rect[1]) - 0.5 * inst.rect[3].max(1.0)) / sc;
+            let along_w = cpx_x * wx + cpx_y * wy;
+            let across_w = cpx_x * wpx + cpx_y * wpy;
+            let seed_ox = page_seed * 1.731;
+            let seed_oy = page_seed * 0.897;
+
+            let s1 = (-along_w * 0.38 + across_w * 0.14) * wind_amt;
+            let s2 = (-along_w * 0.45 + across_w * 0.22) * wind_amt;
+            let s3 = (-along_w * 0.52 + across_w * 0.30) * wind_amt;
+
+            let bank1 = lut.sample_warped_fire(
+                (cpx_x + wx * s1) * 0.0038 + seed_ox - disp_x * 0.65,
+                (cpx_y + wy * s1) * 0.0038 + seed_oy - disp_y * 0.65,
+            );
+            let bank2 = lut.sample_turbulence(
+                (cpx_x + wx * s2) * 0.0064 + seed_ox * 1.7 - disp_x * 1.12,
+                (cpx_y + wy * s2) * 0.0064 + seed_oy * 1.7 - disp_y * 1.12,
+            );
+            let wisp_freq = 0.0086 + 0.0046 * wind_amt;
+            let perp_warp = (bank2 - 0.5) * (0.24 + 0.88 * wind_amt);
             let wisps = lut.sample_warped_fire(
-                lx_p * (0.0075 + 0.0055 * irreg) - t_sec * 0.068,
-                ly_p * (0.0080 + 0.0055 * irreg) + bank2 * (0.12 + 0.56 * irreg),
+                (cpx_x + wx * s3) * wisp_freq + seed_ox * 2.3 - disp_x * 1.72 + wpx * perp_warp,
+                (cpx_y + wy * s3) * wisp_freq + seed_oy * 2.3 - disp_y * 1.72 + wpy * perp_warp,
             );
-            let laminar_sheet = 0.52
-                + 0.24 * lut.fast_sin((uv_y / sc) * std::f32::consts::TAU - t_sec * 0.18)
-                + (bank1 - 0.5) * 0.22;
-            let turbulent_fog = bank1 * 0.44 + bank2 * 0.26 + wisps * 0.42 - 0.14;
-            let raw_fog = (laminar_sheet + (turbulent_fog - laminar_sheet) * irreg).clamp(0.0, 1.0);
-            let strata = 0.58 + 0.42 * smoothstep_f32(0.05, 0.95, uv_y);
+            let laminar_sheet = (0.50 + (bank1 - 0.5) * 0.58 + (bank2 - 0.5) * 0.24).clamp(0.0, 1.15);
+            let turbulent_fog = (bank1 * 0.52 + bank2 * 0.36 + wisps * 0.54 - 0.10).clamp(0.0, 1.35);
+            let raw_fog = laminar_sheet + (turbulent_fog - laminar_sheet) * (0.22 + 0.78 * wind_amt);
+            let s_base = 0.58 + 0.42 * smoothstep_f32(0.04, 0.95, uv_y);
+            let s_ext = 0.92 + 0.08 * uv_y;
+            let strata = s_base + (s_ext - s_base) * (dens * int_t);
             let d_ptr = ((px - pointer.x).powi(2) + (py - pointer.y).powi(2)).sqrt();
-            let ptr_clear = 1.0 - 0.48 * (-d_ptr * 0.0085).exp();
-            let low_cut = 0.48 + (0.03 - 0.48) * dens;
-            let high_cut = 0.96 + (0.78 - 0.96) * dens;
-            let fog_cov = smoothstep_f32(low_cut, high_cut, raw_fog) * strata * ptr_clear;
-            let col_t = (0.55 + ((bank1 * 0.72 + 0.20) - 0.55) * (0.25 + 0.75 * irreg)).clamp(0.0, 1.0);
-            let col = Color::rgba(0.72, 0.80, 0.90, 1.0).lerp(Color::rgba(0.92, 0.96, 1.00, 1.0), col_t);
-            fill = Color::rgba(
-                col.r,
-                col.g,
-                col.b,
-                (fog_cov * (0.36 + 0.26 * dens) * start_c.a.clamp(0.12, 1.0)).clamp(0.0, 0.72),
-            );
+            let ptr_clear = 1.0 - 0.46 * (-d_ptr * 0.0085).exp();
+            let low_cut = 0.54 + (-0.18 - 0.54) * dens;
+            let high_cut = 0.96 + (0.52 - 0.96) * dens;
+            let fog_cov = (smoothstep_f32(low_cut, high_cut, raw_fog) * strata * ptr_clear).clamp(0.0, 1.0);
+
+            let mist_low = Color::rgba(0.66, 0.75, 0.86, 1.0)
+                .lerp(Color::rgba(0.42, 0.50, 0.62, 1.0), dens * int_t);
+            let ridge_lit = (bank1 * 0.46 + wisps * 0.58 - 0.06).clamp(0.0, 1.0);
+            let col_t = 0.52 + (ridge_lit - 0.52) * (0.30 + 0.70 * wind_amt.max(int_t));
+            let col = mist_low.lerp(Color::rgba(0.96, 0.985, 1.00, 1.0), col_t.clamp(0.0, 1.0));
+            let power_gain =
+                (0.24 + (1.34 - 0.24) * int_t.powf(0.88)) * (0.45 + (1.16 - 0.45) * dens);
+            fill = Color::rgba(col.r, col.g, col.b, (fog_cov * power_gain).clamp(0.0, 0.97));
         }
         x if x == ShaderMaterialId::GlobalRisingSmoke as u32 => {
             let lut = FireSimulationLut::global();
+            let (eff_t, page_seed) = if (inst.shadow_color[1] - ATMO_PAGE_MAGIC).abs() < 0.5 {
+                (inst.shadow_color[0], inst.shadow_color[2])
+            } else {
+                let spd = if inst.shadow_color[3] > 0.01 {
+                    inst.shadow_color[3]
+                } else {
+                    1.0
+                };
+                (t_sec * spd, 0.0)
+            };
+            let eff_int = start_c.a.clamp(0.12, 1.0);
+            let int_t = ((eff_int - 0.15) / 0.85).clamp(0.0, 1.0);
             let density_in = if end_c.a > 1.5 { end_c.r.clamp(0.0, 1.0) } else { 0.65 };
-            let irreg = if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.70 };
+            let wind_amt = if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.70 };
             let sc = if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.40, 2.00) } else { 1.0 };
             let dens = ((density_in - 0.10) / 0.90).clamp(0.0, 1.0);
-            let lx_p = (px - inst.rect[0]) / sc;
-            let ly_p = (py - inst.rect[1]) / sc;
+            let lx_p = (px - inst.rect[0]) / sc + page_seed * 137.9;
+            let ly_p = (py - inst.rect[1]) / sc + page_seed * 61.3;
             let rise_alt = (1.0 - uv_y).clamp(0.0, 1.0);
-            let wind = ((px - pointer.x) * 0.00065).clamp(-0.32, 0.32) * rise_alt;
-            let curl_scale = 0.12 + 1.24 * irreg;
-            let sway1 = lut.fast_sin(t_sec * 0.52 - uv_y * 4.4) * (0.16 + 0.34 * rise_alt) * curl_scale;
-            let sway2 = lut.fast_cos(t_sec * 0.41 - uv_y * 6.1 + 1.7) * (0.12 + 0.24 * rise_alt) * curl_scale;
-            let p1 = lut.sample_warped_fire(lx_p * 0.0056 + sway1 + wind, ly_p * 0.0060 + t_sec * 0.29);
-            let p2 = lut.sample_warped_fire(lx_p * 0.0112 - sway2 + 4.3, ly_p * 0.0118 + t_sec * 0.46);
-            let laminar_ribbons = 0.54 + 0.34 * lut.fast_sin(lx_p * 0.024 + wind * 2.2) * (0.7 + 0.3 * p1);
-            let turbulent_plumes = p1 * 0.58 + p2 * 0.52;
-            let plume_field = laminar_ribbons + (turbulent_plumes - laminar_ribbons) * irreg;
+
+            let phi1 = page_seed * 2.199 + 0.85;
+            let phi2 = page_seed * 1.371 + 2.05;
+            let w1 = 0.165_f32;
+            let w2 = 0.370_f32;
+            let th1 = w1 * eff_t + phi1;
+            let th2 = w2 * eff_t + phi2;
+            let x_lat = (-0.75 * th1.cos() + (1.0 / 12.0) * (3.0 * th1).cos()) / w1
+                - (0.20 / w2) * th2.cos();
+
+            let t_ret = eff_t - rise_alt * 0.85;
+            let rth1 = w1 * t_ret + phi1;
+            let rth2 = w2 * t_ret + phi2;
+            let v_lean = (0.75 * rth1.sin() - 0.25 * (3.0 * rth1).sin()) + 0.20 * rth2.sin();
+
+            let ptr_wind = ((px - pointer.x) * 0.0011).clamp(-0.45, 0.45);
+            let crosswind_speed = wind_amt * 1.06;
+            let lat_disp = crosswind_speed * x_lat;
+            let altitude_bend =
+                rise_alt.powf(1.18) * wind_amt * 1.50 * v_lean + ptr_wind * rise_alt;
+
+            let rise_speed1 = 0.32 + (0.74 - 0.32) * wind_amt;
+            let rise_speed2 = 0.50 + (1.18 - 0.50) * wind_amt;
+            let curl_scale = 0.10 + 1.35 * wind_amt;
+            let sway1 = lut.fast_sin(eff_t * (0.62 + 0.95 * wind_amt) + uv_y * 4.6 + page_seed * 1.9)
+                * (0.12 + 0.38 * rise_alt)
+                * curl_scale;
+            let sway2 =
+                lut.fast_cos(eff_t * (0.50 + 0.85 * wind_amt) + uv_y * 6.4 + 1.7 + page_seed * 2.7)
+                    * (0.09 + 0.30 * rise_alt)
+                    * curl_scale;
+
+            let p1 = lut.sample_warped_fire(
+                lx_p * 0.0050 - altitude_bend - lat_disp * 0.58 + sway1,
+                ly_p * 0.0054 + eff_t * rise_speed1,
+            );
+            let p2 = lut.sample_warped_fire(
+                lx_p * 0.0102 - altitude_bend * 1.25 - lat_disp * 0.98 - sway2 + 4.3,
+                ly_p * 0.0108 + eff_t * rise_speed2,
+            );
+            let p3 = lut.sample_turbulence(
+                lx_p * 0.0175 - altitude_bend * 1.45 - lat_disp * 1.42,
+                ly_p * 0.0165 + eff_t * (rise_speed2 * 1.28) + (p1 - 0.5) * 0.65,
+            );
+
+            let laminar_ribbons =
+                0.52 + 0.38 * lut.fast_sin(lx_p * 0.022 - altitude_bend * 2.4) * (0.65 + 0.35 * p1);
+            let turbulent_plumes = (p1 * 0.56 + p2 * 0.46 + p3 * 0.36 - 0.06).clamp(0.0, 1.35);
+            let plume_field = laminar_ribbons + (turbulent_plumes - laminar_ribbons) * (0.18 + 0.82 * wind_amt);
             let tendril = smoothstep_f32(
-                0.60 + (0.15 - 0.60) * dens,
-                0.95 + (0.72 - 0.95) * dens,
+                0.62 + (-0.14 - 0.62) * dens,
+                0.96 + (0.54 - 0.96) * dens,
                 plume_field,
             );
-            let vertical_env = (0.50 + 0.50 * smoothstep_f32(0.0, 0.72, uv_y))
-                * smoothstep_f32(0.0, 0.08, uv_y + 0.03);
-            let smoke_cov = tendril * vertical_env;
-            let col = Color::rgba(0.46, 0.52, 0.60, 1.0).lerp(
-                Color::rgba(0.88, 0.92, 0.98, 1.0),
-                (p1 * (0.35 + 0.50 * irreg) + 0.24).clamp(0.0, 1.0),
+            let v_low = 0.40 + 0.60 * smoothstep_f32(0.0, 0.76, uv_y);
+            let v_hi = 0.86 + 0.14 * smoothstep_f32(0.0, 0.55, uv_y);
+            let vertical_env =
+                (v_low + (v_hi - v_low) * (dens * int_t)) * smoothstep_f32(0.0, 0.06, uv_y + 0.03);
+            let smoke_cov = (tendril * vertical_env).clamp(0.0, 1.0);
+
+            let has_smoke_style = inst.border_color[3] >= 0.5;
+            let (mut pri_c, mut sec_c, blackness, rainbow_cycle) = if has_smoke_style {
+                (
+                    Color::rgba(start_c.r, start_c.g, start_c.b, 1.0),
+                    Color::rgba(
+                        inst.border_color[0],
+                        inst.border_color[1],
+                        inst.border_color[2],
+                        1.0,
+                    ),
+                    (inst.border_color[3] - 1.0).clamp(0.0, 1.0),
+                    end_c.a > 2.5,
+                )
+            } else {
+                (
+                    Color::rgba(0.925, 0.949, 0.980, 1.0),
+                    Color::rgba(0.365, 0.408, 0.471, 1.0),
+                    0.35,
+                    false,
+                )
+            };
+            if rainbow_cycle {
+                let hue_base =
+                    (eff_t * 0.045 + uv_y * 0.32 + uv_x * 0.14 + page_seed * 0.17).rem_euclid(1.0);
+                pri_c = color_cycling_spectrum(hue_base);
+                let sc_raw = color_cycling_spectrum((hue_base + 0.14).rem_euclid(1.0));
+                sec_c = Color::rgba(sc_raw.r * 0.58, sc_raw.g * 0.58, sc_raw.b * 0.58, 1.0);
+            }
+
+            let mix_sp = sec_c.lerp(pri_c, 0.52);
+            let light_fold = Color::rgba(
+                (mix_sp.r * 0.86 + pri_c.r * 0.16).clamp(0.0, 1.0),
+                (mix_sp.g * 0.86 + pri_c.g * 0.16).clamp(0.0, 1.0),
+                (mix_sp.b * 0.86 + pri_c.b * 0.16).clamp(0.0, 1.0),
+                1.0,
             );
-            fill = Color::rgba(
-                col.r,
-                col.g,
-                col.b,
-                (smoke_cov * (0.42 + 0.24 * dens) * start_c.a.clamp(0.12, 1.0)).clamp(0.0, 0.74),
+            let ash_mul = 0.64 + (0.36 - 0.64) * (dens * int_t);
+            let mid_ash = Color::rgba(
+                sec_c.r * ash_mul,
+                sec_c.g * ash_mul,
+                sec_c.b * ash_mul,
+                1.0,
             );
+            let pitch_soot = Color::rgba(
+                0.008 + pri_c.r * 0.016,
+                0.010 + pri_c.g * 0.016,
+                0.014 + pri_c.b * 0.016,
+                1.0,
+            );
+            let dark_core = if blackness < 0.35 {
+                light_fold.lerp(mid_ash, blackness / 0.35)
+            } else {
+                mid_ash.lerp(pitch_soot, (blackness - 0.35) / 0.65)
+            };
+
+            let crest_dim = 1.0 - 0.58 * smoothstep_f32(0.36, 1.0, blackness);
+            let airy_lift = 0.06 * (1.0 - smoothstep_f32(0.0, 0.38, blackness));
+            let lit_vapor = Color::rgba(
+                (pri_c.r * crest_dim + airy_lift).clamp(0.0, 1.0),
+                (pri_c.g * crest_dim + airy_lift).clamp(0.0, 1.0),
+                (pri_c.b * crest_dim + airy_lift).clamp(0.0, 1.0),
+                1.0,
+            );
+
+            let lit_smoke = (p1 * 0.46 + p3 * 0.52 - 0.12 * smoke_cov).clamp(0.0, 1.0);
+            let soot_lo = 0.06 + (0.28 - 0.06) * blackness;
+            let soot_hi = 0.78 + (0.90 - 0.78) * blackness;
+            let col = dark_core.lerp(lit_vapor, smoothstep_f32(soot_lo, soot_hi, lit_smoke));
+            let smoke_gain =
+                (0.26 + (1.38 - 0.26) * int_t.powf(0.88)) * (0.46 + (1.16 - 0.46) * dens);
+            fill = Color::rgba(col.r, col.g, col.b, (smoke_cov * smoke_gain).clamp(0.0, 0.97));
         }
         x if x == ShaderMaterialId::GlobalCandlelight as u32 => {
             let lut = FireSimulationLut::global();
+            let (eff_t, page_seed) = if (inst.shadow_color[1] - ATMO_PAGE_MAGIC).abs() < 0.5 {
+                (inst.shadow_color[0], inst.shadow_color[2])
+            } else {
+                (t_sec, 0.0)
+            };
+            let seed_shift_x = if page_seed > 0.5 {
+                ((page_seed * 1.618).sin()) * 0.09
+            } else {
+                0.0
+            };
+            let seed_shift_y = if page_seed > 0.5 {
+                ((page_seed * 2.718).cos()) * 0.05
+            } else {
+                0.0
+            };
+            let eff_tc = eff_t + page_seed * 3.17;
             let density_in = if end_c.a > 1.5 { end_c.r.clamp(0.0, 1.0) } else { 0.65 };
             let irreg = if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.70 };
             let sc = if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.40, 2.00) } else { 1.0 };
             let inv_sc = 1.0 / sc;
             let dens = ((density_in - 0.10) / 0.90).clamp(0.0, 1.0);
-            let draft = (lut.sample_turbulence(t_sec * 0.48, 1.7) - 0.5) * irreg;
-            let draft2 = (lut.sample_turbulence(3.1, t_sec * 0.62) - 0.5) * irreg;
+            let draft = (lut.sample_turbulence(eff_tc * 0.48, 1.7) - 0.5) * irreg;
+            let draft2 = (lut.sample_turbulence(3.1, eff_tc * 0.62) - 0.5) * irreg;
             let raw_flicker = 0.82
-                + 0.10 * lut.fast_sin(t_sec * 6.9)
-                + 0.06 * lut.fast_sin(t_sec * 14.7 + 1.1)
-                + 0.04 * lut.fast_cos(t_sec * 23.3)
+                + 0.10 * lut.fast_sin(eff_tc * 6.9)
+                + 0.06 * lut.fast_sin(eff_tc * 14.7 + 1.1)
+                + 0.04 * lut.fast_cos(eff_tc * 23.3)
                 + draft * 0.36;
             let flicker = (1.0 + (raw_flicker - 1.0) * irreg).clamp(0.48, 1.18);
             let aspect = (inst.rect[2] / inst.rect[3].max(1.0)).max(0.35);
-            let sway_x = (lut.fast_sin(t_sec * 2.2) * 0.018 + draft * 0.042) * irreg;
-            let sway_y = (lut.fast_cos(t_sec * 3.1) * 0.010 + draft2 * 0.024) * irreg;
-            let f1x = 0.74 + sway_x;
-            let f1y = 0.70 + sway_y;
+            let sway_x = (lut.fast_sin(eff_tc * 2.2) * 0.018 + draft * 0.042) * irreg;
+            let sway_y = (lut.fast_cos(eff_tc * 3.1) * 0.010 + draft2 * 0.024) * irreg;
+            let f1x = 0.74 + seed_shift_x + sway_x;
+            let f1y = 0.70 + seed_shift_y + sway_y;
             let mut d1x = (uv_x - f1x) * aspect * inv_sc;
             let d1y = (uv_y - f1y) * 0.62 * inv_sc;
             if uv_y < f1y {
-                let tip_waver = lut.fast_sin(((f1y - uv_y) * inv_sc) * 24.0 - t_sec * 7.5) * 0.018 * irreg;
+                let tip_waver = lut.fast_sin(((f1y - uv_y) * inv_sc) * 24.0 - eff_tc * 7.5) * 0.018 * irreg;
                 d1x = (d1x + tip_waver) * (1.0 + ((f1y - uv_y) * inv_sc) * 2.6);
             }
             let r1 = (d1x * d1x + d1y * d1y).sqrt();
             let rg = ((((uv_x - (f1x + 0.028 * sc)) * aspect) * inv_sc).powi(2)
                 + (((uv_y - (f1y - 0.020 * sc)) * 0.65) * inv_sc).powi(2))
             .sqrt();
-            let r2 = ((((uv_x - (0.22 - sway_x * 0.65)) * aspect) * inv_sc).powi(2)
-                + (((uv_y - (0.78 - sway_y * 0.5)) * 0.68) * inv_sc).powi(2))
+            let r2 = ((((uv_x - (0.22 - seed_shift_x * 0.7 - sway_x * 0.65)) * aspect) * inv_sc).powi(2)
+                + (((uv_y - (0.78 - seed_shift_y * 0.6 - sway_y * 0.5)) * 0.68) * inv_sc).powi(2))
             .sqrt();
-            let r3 = ((((uv_x - (0.49 + sway_x * 0.45)) * aspect) * inv_sc).powi(2)
-                + (((uv_y - (0.84 + sway_y * 0.35)) * 0.72) * inv_sc).powi(2))
+            let r3 = ((((uv_x - (0.49 + seed_shift_y - sway_x * -0.45)) * aspect) * inv_sc).powi(2)
+                + (((uv_y - (0.84 + seed_shift_x * 0.4 + sway_y * 0.35)) * 0.72) * inv_sc).powi(2))
             .sqrt();
             let bloom_spread = 1.6 + 1.2 * (1.0 - dens);
             let core1 = (-r1 * 21.0).exp() * flicker;
@@ -3437,10 +4127,10 @@ pub fn evaluate_sdf_instance_foreground(
             let bloom1 = (-r1 * bloom_spread).exp() * (0.75 + 0.25 * flicker) * (0.65 + 0.50 * dens);
             let ghost = (-rg * 13.0).exp() * flicker * 0.34 * (0.25 + 0.90 * dens);
             let companion = ((-r2 * 14.0).exp() * 0.48 + (-r2 * 3.0).exp() * 0.40)
-                * (1.0 + 0.18 * irreg * lut.fast_sin(t_sec * 5.4 + 2.0))
+                * (1.0 + 0.18 * irreg * lut.fast_sin(eff_tc * 5.4 + 2.0))
                 * smoothstep_f32(0.08, 0.65, dens);
             let candle3 = ((-r3 * 16.0).exp() * 0.40 + (-r3 * 3.6).exp() * 0.30)
-                * (1.0 + 0.16 * irreg * lut.fast_cos(t_sec * 6.1 + 1.1))
+                * (1.0 + 0.16 * irreg * lut.fast_cos(eff_tc * 6.1 + 1.1))
                 * smoothstep_f32(0.48, 0.96, dens);
             let edge_m = uv_x.min(1.0 - uv_x).min(uv_y.min(1.0 - uv_y));
             let rim_warmth = (-edge_m * 11.0).exp() * (0.08 + 0.22 * dens) * flicker;
@@ -3603,6 +4293,99 @@ pub fn evaluate_sdf_instance_foreground(
             );
             fill = Color::rgba(c[0], c[1], c[2], c[3]);
         }
+        x if x == ShaderMaterialId::GlobalFireflies as u32 => {
+            if (inst.shadow_color[3] - fireflies::POSE_MAGIC).abs() < 0.01 {
+                let c = fireflies::evaluate_firefly_quad_pixel(px, py, inst);
+                fill = Color::rgba(c[0], c[1], c[2], c[3]);
+            } else {
+                let has_colors = start_c.r > 0.01 || start_c.g > 0.01 || start_c.b > 0.01;
+                let has_sec = inst.border_color[0] > 0.01
+                    || inst.border_color[1] > 0.01
+                    || inst.border_color[2] > 0.01;
+                let params = fireflies::FireflyParams {
+                    intensity: start_c.a.clamp(0.0, 1.0),
+                    density: if end_c.a > 1.5 { end_c.r.clamp(0.05, 1.0) } else { 0.55 },
+                    glow_duration: if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.50 },
+                    speed_scale: if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.40, 2.00) } else { 1.0 },
+                    size_scale: if inst.border_color[3] > 0.05 {
+                        inst.border_color[3].clamp(0.45, 2.00)
+                    } else {
+                        1.0
+                    },
+                    primary_rgb: if has_colors {
+                        [start_c.r, start_c.g, start_c.b]
+                    } else {
+                        [0.78, 1.00, 0.24]
+                    },
+                    secondary_rgb: if has_sec {
+                        [inst.border_color[0], inst.border_color[1], inst.border_color[2]]
+                    } else {
+                        [0.36, 0.92, 0.14]
+                    },
+                    rainbow_cycle: end_c.a > 2.5,
+                };
+                let (eff_t, flock_seed) = if (inst.shadow_color[1] - fireflies::POSE_MAGIC).abs() < 0.01 {
+                    (inst.shadow_color[2], inst.shadow_color[3].round().max(0.0) as u32)
+                } else {
+                    (t_sec, 0)
+                };
+                let c = fireflies::evaluate_global_fireflies_seeded(
+                    px - inst.rect[0],
+                    py - inst.rect[1],
+                    inst.rect[2],
+                    inst.rect[3],
+                    eff_t,
+                    params,
+                    flock_seed,
+                );
+                fill = Color::rgba(c[0], c[1], c[2], c[3]);
+            }
+        }
+        x if x == ShaderMaterialId::GlobalSnowflakes as u32 => {
+            let c = snowflakes::evaluate_snowflake_instance_pixel(px, py, inst);
+            fill = Color::rgba(c[0], c[1], c[2], c[3]);
+        }
+        x if x == ShaderMaterialId::GlobalSwallows as u32 => {
+            if (inst.shadow_color[3] - swallows::POSE_MAGIC).abs() < 0.01 {
+                let c = swallows::evaluate_swallow_quad_pixel(px, py, inst);
+                fill = Color::rgba(c[0], c[1], c[2], c[3]);
+            } else {
+                let spd = if inst.border_color[0] > 0.01 {
+                    inst.border_color[0].clamp(0.15, 1.0)
+                } else {
+                    0.45
+                };
+                let params = swallows::SwallowParams {
+                    speed: spd,
+                    flock_density: if end_c.a > 1.5 { end_c.r.clamp(0.05, 1.0) } else { 0.58 },
+                    frequency: if end_c.a > 1.5 { end_c.g.clamp(0.0, 1.0) } else { 0.55 },
+                    bird_count_scale: if end_c.a > 1.5 && end_c.b > 0.05 { end_c.b.clamp(0.50, 1.70) } else { 1.0 },
+                };
+                let (eff_t, flock_seed) = if (inst.shadow_color[1] - swallows::POSE_MAGIC).abs() < 0.01 {
+                    (inst.shadow_color[2], inst.shadow_color[3].round().max(0.0) as u32)
+                } else {
+                    (t_sec, 0)
+                };
+                let c = swallows::evaluate_global_swallows_seeded(
+                    px - inst.rect[0],
+                    py - inst.rect[1],
+                    inst.rect[2],
+                    inst.rect[3],
+                    eff_t,
+                    params,
+                    flock_seed,
+                );
+                fill = Color::rgba(c[0], c[1], c[2], (c[3] * start_c.a).clamp(0.0, 1.0));
+            }
+        }
+        x if x == ShaderMaterialId::GlobalHearts as u32 => {
+            let c = hearts::evaluate_heart_instance_pixel(px, py, inst);
+            fill = Color::rgba(c[0], c[1], c[2], c[3]);
+        }
+        x if x == ShaderMaterialId::GlobalFrost as u32 => {
+            let c = frost::evaluate_frost_instance_pixel(px, py, inst);
+            fill = Color::rgba(c[0], c[1], c[2], c[3]);
+        }
         _ => {}
     }
 
@@ -3635,8 +4418,7 @@ pub fn evaluate_sdf_instance_foreground(
             fill.a = prev_a.max(rim_t * 0.82 * glow_gain);
         } else if has_fire_border && material_id != ShaderMaterialId::ProceduralFire as u32 {
             let lut = FireSimulationLut::global();
-            let wind = ((px - pointer.x) * 0.0012).clamp(-0.12, 0.12);
-            let nx = (px - inst.rect[0]) * 0.018 + wind * (1.0 - uv_y);
+            let nx = (px - inst.rect[0]) * 0.018;
             let ny = (py - inst.rect[1]) * 0.021 + t_sec * 0.52;
             let turb = lut.sample_turbulence(nx, ny);
             let warp = lut.sample_warped_fire(nx * 0.72, ny * 0.72);
@@ -3793,6 +4575,196 @@ pub fn evaluate_sdf_instance_pixel(
     } else {
         backdrop_color.lerp(fg, eff_alpha)
     }
+}
+
+fn replace_instance_buffer_fetches(src: &str) -> String {
+    let needle = "u_instances.instances[";
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut rest = src;
+    while let Some(pos) = rest.find(needle) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + needle.len()..];
+        let mut depth = 1_i32;
+        let mut end_idx = None;
+        for (i, ch) in after.char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth -= 1;
+                if depth == 0 {
+                    end_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if let Some(end) = end_idx {
+            out.push_str("iguanodon_fetch_instance(uint(");
+            out.push_str(&after[..end]);
+            out.push_str("))");
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(needle);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Returns the WebGL 2.0 (`#version 300 es`) instanced vertex shader derived directly from
+/// `shaders/sdf_uber.vert`, reading `SdfInstance` records from a `128`-wide `RGBA32F` 2D texture
+/// (`u_instance_tex`) via `gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, instanceCount)`.
+pub fn webgl2_uber_vertex_glsl() -> String {
+    let raw = include_str!("../shaders/sdf_uber.vert");
+    let body_marker = "void main() {";
+    let body = raw
+        .find(body_marker)
+        .map(|i| &raw[i + body_marker.len()..])
+        .unwrap_or("");
+
+    let mut converted = replace_instance_buffer_fetches(body);
+    converted = converted
+        .replace(
+            "uint idx = uint(gl_VertexIndex) >> 2u;",
+            "uint idx = uint(gl_InstanceID);\n    vec2 iguanodon_corner = (gl_VertexID == 0 || gl_VertexID == 3) ? vec2(0.0, 0.0) : ((gl_VertexID == 1) ? vec2(1.0, 0.0) : ((gl_VertexID == 2 || gl_VertexID == 4) ? vec2(1.0, 1.0) : vec2(0.0, 1.0)));\n    vec4 in_pos_uv = vec4(0.0, 0.0, -1.0, 0.0);",
+        )
+        .replace("mix(q_min, q_max, in_pos_uv.zw)", "mix(q_min, q_max, iguanodon_corner)")
+        .replace("pc.viewport", "u_viewport")
+        .replace("pc.pointer", "u_pointer")
+        .replace("pc.time_sec", "u_time_sec")
+        .replace("pc.flags", "u_flags");
+
+    if let Some(last_brace) = converted.rfind('}') {
+        converted.insert_str(last_brace, "    gl_Position.y = -gl_Position.y;\n");
+    }
+
+    format!(
+        "#version 300 es\n\
+         precision highp float;\n\
+         precision highp int;\n\
+         precision highp sampler2D;\n\
+         struct SdfInstance {{\n\
+             vec4 rect;\n\
+             vec4 corner_radii;\n\
+             vec4 clip_rect;\n\
+             vec4 fill_color_start;\n\
+             vec4 fill_color_end;\n\
+             vec4 border_color;\n\
+             vec4 shadow_color;\n\
+             vec4 params;\n\
+         }};\n\
+         uniform sampler2D u_instance_tex;\n\
+         uniform vec2 u_viewport;\n\
+         uniform vec2 u_pointer;\n\
+         uniform float u_time_sec;\n\
+         uniform uint u_flags;\n\
+         out vec2 v_px;\n\
+         flat out uint v_inst_idx;\n\
+         SdfInstance iguanodon_fetch_instance(uint idx) {{\n\
+             int base = int(idx) * 8;\n\
+             int row = base >> 7;\n\
+             int col = base & 127;\n\
+             SdfInstance s;\n\
+             s.rect             = texelFetch(u_instance_tex, ivec2(col + 0, row), 0);\n\
+             s.corner_radii     = texelFetch(u_instance_tex, ivec2(col + 1, row), 0);\n\
+             s.clip_rect        = texelFetch(u_instance_tex, ivec2(col + 2, row), 0);\n\
+             s.fill_color_start = texelFetch(u_instance_tex, ivec2(col + 3, row), 0);\n\
+             s.fill_color_end   = texelFetch(u_instance_tex, ivec2(col + 4, row), 0);\n\
+             s.border_color     = texelFetch(u_instance_tex, ivec2(col + 5, row), 0);\n\
+             s.shadow_color     = texelFetch(u_instance_tex, ivec2(col + 6, row), 0);\n\
+             s.params           = texelFetch(u_instance_tex, ivec2(col + 7, row), 0);\n\
+             return s;\n\
+         }}\n\
+         void main() {{{converted}"
+    )
+}
+
+/// Returns the WebGL 2.0 (`#version 300 es`) uber fragment shader derived directly from
+/// `shaders/sdf_uber.frag`, with HiDPI physical-pixel SDF anti-aliasing (`u_pixel_scale`).
+pub fn webgl2_uber_fragment_glsl() -> String {
+    let raw = include_str!("../shaders/sdf_uber.frag");
+    let out_marker = "out vec4 out_color;";
+    let body = raw
+        .find(out_marker)
+        .map(|i| &raw[i + out_marker.len()..])
+        .unwrap_or("");
+
+    let mut converted = replace_instance_buffer_fetches(body);
+    converted = converted
+        .replace("[[dont_unroll]] ", "")
+        .replace("[[dont_unroll]]", "")
+        .replace("[[unroll]] ", "")
+        .replace("[[unroll]]", "")
+        .replace("pc.viewport", "u_viewport")
+        .replace("pc.pointer", "u_pointer")
+        .replace("pc.time_sec", "u_time_sec")
+        .replace("pc.flags", "u_flags")
+        .replace(
+            "vec3 tex_rgb = texture(u_showcase_tex, clamp(uv, 0.0, 1.0)).rgb;\n        fill = vec4(tex_rgb, fill.a);",
+            "vec4 tex_c = texture(u_showcase_tex, clamp(uv, 0.0, 1.0));\n        fill = vec4(tex_c.rgb, tex_c.a * fill.a);",
+        )
+        .replace(
+            "if (dist > 0.5) {",
+            "if (dist * u_pixel_scale > 0.5) {",
+        )
+        .replace(
+            "if (border_w > 0.0 && dist >= -border_w) {",
+            "if (border_w > 0.0 && (dist + border_w) * u_pixel_scale > -0.5) {\n        float iguanodon_inner_aa = clamp((dist + border_w) * u_pixel_scale + 0.5, 0.0, 1.0);",
+        )
+        .replace(
+            "float next_a = max(fill.a, bc.a);\n        fill = mix(fill, bc, bc.a);\n        fill.a = next_a;",
+            "float eff_ba = bc.a * iguanodon_inner_aa;\n        float next_a = max(fill.a, eff_ba);\n        fill = mix(fill, bc, eff_ba);\n        fill.a = next_a;",
+        )
+        .replace(
+            "float edge_aa = clamp(0.5 - dist, 0.0, 1.0);",
+            "float edge_aa = clamp(0.5 - dist * u_pixel_scale, 0.0, 1.0);",
+        );
+
+    format!(
+        "#version 300 es\n\
+         precision highp float;\n\
+         precision highp int;\n\
+         precision highp sampler2D;\n\
+         struct SdfInstance {{\n\
+             vec4 rect;\n\
+             vec4 corner_radii;\n\
+             vec4 clip_rect;\n\
+             vec4 fill_color_start;\n\
+             vec4 fill_color_end;\n\
+             vec4 border_color;\n\
+             vec4 shadow_color;\n\
+             vec4 params;\n\
+         }};\n\
+         uniform sampler2D u_instance_tex;\n\
+         uniform sampler2D u_showcase_tex;\n\
+         uniform sampler2D u_glyph_atlas;\n\
+         uniform sampler2D u_noise_lut;\n\
+         uniform sampler2D u_icon_atlas;\n\
+         uniform vec2 u_viewport;\n\
+         uniform vec2 u_pointer;\n\
+         uniform float u_time_sec;\n\
+         uniform uint u_flags;\n\
+         uniform float u_pixel_scale;\n\
+         in vec2 v_px;\n\
+         flat in uint v_inst_idx;\n\
+         out vec4 out_color;\n\
+         SdfInstance iguanodon_fetch_instance(uint idx) {{\n\
+             int base = int(idx) * 8;\n\
+             int row = base >> 7;\n\
+             int col = base & 127;\n\
+             SdfInstance s;\n\
+             s.rect             = texelFetch(u_instance_tex, ivec2(col + 0, row), 0);\n\
+             s.corner_radii     = texelFetch(u_instance_tex, ivec2(col + 1, row), 0);\n\
+             s.clip_rect        = texelFetch(u_instance_tex, ivec2(col + 2, row), 0);\n\
+             s.fill_color_start = texelFetch(u_instance_tex, ivec2(col + 3, row), 0);\n\
+             s.fill_color_end   = texelFetch(u_instance_tex, ivec2(col + 4, row), 0);\n\
+             s.border_color     = texelFetch(u_instance_tex, ivec2(col + 5, row), 0);\n\
+             s.shadow_color     = texelFetch(u_instance_tex, ivec2(col + 6, row), 0);\n\
+             s.params           = texelFetch(u_instance_tex, ivec2(col + 7, row), 0);\n\
+             return s;\n\
+         }}\n\
+         {converted}"
+    )
 }
 
 #[cfg(test)]
@@ -4493,7 +5465,7 @@ mod tests {
         assert!(e_mid > e_min * 2.5, "Mid frost must be >2.5x stronger than min ({} vs {})", e_mid, e_min);
         assert!(e_max > e_mid * 2.2, "Max frost must be >2.2x more pronounced than mid ({} vs {})", e_max, e_mid);
 
-        // 2. At max fire distance (1.00 == previous 40% setting), rising smoke reaches >70px above icon top edge
+        // 2. At max fire distance (1.00), slender dancing flame tongues reach >60px above icon top edge without grey ash smudge
         let fire_inst = SdfPrimitiveInstance {
             rect: [200.0, 300.0, 60.0, 60.0],
             clip_rect: [200.0, 300.0, 60.0, 60.0],
@@ -4509,12 +5481,24 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (smoke_col, smoke_a) = evaluate_sdf_instance_foreground(&fire_inst, 230.0, 236.0, ptr, 0.8);
-        assert!(smoke_a > 0.04, "Max-distance fire smoke plume (former 40% reach) must extend >60px above icon top edge (got alpha={})", smoke_a);
+        let mut peak_upper_a = 0.0_f32;
+        let mut peak_upper_col = Color::TRANSPARENT;
+        for sx in (218..=242).step_by(2) {
+            let (c, a) = evaluate_sdf_instance_foreground(&fire_inst, sx as f32, 236.0, ptr, 0.8);
+            if a > peak_upper_a {
+                peak_upper_a = a;
+                peak_upper_col = c;
+            }
+        }
         assert!(
-            smoke_col.b > 0.18 && (smoke_col.r - smoke_col.b) < 0.45,
-            "Upper fire plume must transition into smoky ash/grey tones rather than pure saturated fire: {:?}",
-            smoke_col
+            peak_upper_a > 0.08,
+            "Max-distance dancing flame tongue must extend >60px above icon top edge (got alpha={})",
+            peak_upper_a
+        );
+        assert!(
+            peak_upper_col.r > peak_upper_col.g && peak_upper_col.g > peak_upper_col.b,
+            "Upper narrowing flame tongue tip must remain pure warm amber/orange rather than muddy grey smudge: {:?}",
+            peak_upper_col
         );
     }
 
@@ -4604,11 +5588,15 @@ mod tests {
         // Horizontal side 6px outside right edge (x = 266, y = 330 == cy) must have ZERO flame protrusion!
         let (_, side_6px) = evaluate_sdf_instance_foreground(&fire_tall, 266.0, 330.0, ptr, 0.6);
         assert_eq!(side_6px, 0.0, "Flames must stay tight on horizontal sides (0 alpha at 6px outside side)");
-        // Upper flame 36px above icon top (y = 264): central candle spine (x ~ 228..232) is active while outer corners (x = 202, 258) have tapered to 0!
-        let (_, center_spire) = evaluate_sdf_instance_foreground(&fire_tall, 230.0, 264.0, ptr, 0.6);
+        // Upper flame 36px above icon top (y = 264): central dancing spire band (x ~ 220..240) is active while outer corners (x = 200, 260) have tapered to 0!
+        let mut center_spire = 0.0_f32;
+        for sx in (220..=240).step_by(2) {
+            let (_, a) = evaluate_sdf_instance_foreground(&fire_tall, sx as f32, 264.0, ptr, 0.6);
+            center_spire = center_spire.max(a);
+        }
         let (_, corner_left) = evaluate_sdf_instance_foreground(&fire_tall, 200.0, 264.0, ptr, 0.6);
         let (_, corner_right) = evaluate_sdf_instance_foreground(&fire_tall, 260.0, 264.0, ptr, 0.6);
-        assert!(center_spire > 0.10, "Central candle spire must rise tall at max distance: {}", center_spire);
+        assert!(center_spire > 0.10, "Central flame spire must rise tall at max distance: {}", center_spire);
         assert_eq!(corner_left, 0.0, "High-distance flame must taper inward like a candle on the left");
         assert_eq!(corner_right, 0.0, "High-distance flame must taper inward like a candle on the right");
 
@@ -4645,5 +5633,224 @@ mod tests {
         }
         assert!(e_mid > e_min * 4.0, "Mid control flame distance must strongly exceed barely-visible min ({} vs {})", e_mid, e_min);
         assert!(e_tall > e_mid * 1.5, "Max control flame distance must exceed mid distance ({} vs {})", e_tall, e_mid);
+    }
+
+    #[test]
+    fn test_height_dependent_flame_smoke_and_upward_convective_motion() {
+        let ptr = Point::new(230.0, 330.0);
+        let make_fire_icon = |dist: f32| SdfPrimitiveInstance {
+            rect: [200.0, 300.0, 60.0, 60.0],
+            clip_rect: [200.0, 300.0, 60.0, 60.0],
+            fill_color_start: [1.0, 1.0, 1.0, 1.0],
+            fill_color_end: [14.0, 0.16, 0.90, dist],
+            border_color: [0.25, 0.50, 0.75, dist],
+            shadow_color: [0.0; 4],
+            params: [
+                1.2,
+                0.0,
+                3.6,
+                pack_material_and_border(ShaderMaterialId::IconAtlas, BorderShaderEffect::FireBorder),
+            ],
+            ..Default::default()
+        };
+
+        let measure_smoke_energy = |inst: &SdfPrimitiveInstance| -> f32 {
+            let mut sum = 0.0_f32;
+            for py in (152..=296).step_by(2) {
+                for px in (204..=256).step_by(2) {
+                    let (col, a) =
+                        evaluate_sdf_instance_foreground(inst, px as f32, py as f32, ptr, 0.65);
+                    // Rising silver-grey smoke wisps leaving the tips have cool neutral chromaticity (b >= r * 0.58),
+                    // whereas incandescent amber flame pixels have r >> b (b < r * 0.25).
+                    if a > 0.012 && col.b >= col.r * 0.58 {
+                        sum += a;
+                    }
+                }
+            }
+            sum
+        };
+
+        let smoke_min = measure_smoke_energy(&make_fire_icon(0.10));
+        let smoke_mid = measure_smoke_energy(&make_fire_icon(0.50));
+        let smoke_tall = measure_smoke_energy(&make_fire_icon(1.00));
+
+        assert_eq!(
+            smoke_min, 0.0,
+            "Tiny 10% ember rim must emit zero smoke wisps, got {}",
+            smoke_min
+        );
+        assert!(
+            smoke_mid > 0.35,
+            "Medium 50% flames must emit a subtle visible smoke wisp above the tips, got {}",
+            smoke_mid
+        );
+        assert!(
+            smoke_tall > smoke_mid * 2.0,
+            "Tall 100% flames must emit more smoke than 50% flames ({} vs {})",
+            smoke_tall,
+            smoke_mid
+        );
+
+        // Verify upward convective motion without wide side-to-side tree-waving across 8 animation steps
+        let fire_anim = make_fire_icon(0.75);
+        let mut min_cx = f32::INFINITY;
+        let mut max_cx = f32::NEG_INFINITY;
+        let mut prev_grid = Vec::<f32>::new();
+        let mut temporal_change = 0.0_f32;
+        for step in 0..8 {
+            let t = step as f32 * 0.12;
+            let mut wx_sum = 0.0_f32;
+            let mut w_sum = 0.0_f32;
+            let mut cur_grid = Vec::with_capacity(400);
+            for py in (224..=292).step_by(4) {
+                for px in (204..=256).step_by(2) {
+                    let (_, a) =
+                        evaluate_sdf_instance_foreground(&fire_anim, px as f32, py as f32, ptr, t);
+                    wx_sum += (px as f32) * a;
+                    w_sum += a;
+                    cur_grid.push(a);
+                }
+            }
+            assert!(w_sum > 5.0);
+            let centroid_x = wx_sum / w_sum;
+            min_cx = min_cx.min(centroid_x);
+            max_cx = max_cx.max(centroid_x);
+            if !prev_grid.is_empty() {
+                for (a0, a1) in prev_grid.iter().zip(cur_grid.iter()) {
+                    temporal_change += (a1 - a0).abs();
+                }
+            }
+            prev_grid = cur_grid;
+        }
+        let lateral_sway_span = max_cx - min_cx;
+        assert!(
+            lateral_sway_span < 3.2,
+            "Flame horizontal centroid must stay planted without wide side-to-side tree sway (span={} px)",
+            lateral_sway_span
+        );
+        assert!(
+            temporal_change > 12.0,
+            "Upward convective licks and rising tips must actively animate across frames (change={})",
+            temporal_change
+        );
+
+        // Verify strict scroll & touch-pointer invariance: scrolling an App Drawer IconAtlas cell
+        // vertically/horizontally or moving the touch pointer must NEVER scramble or speed up the flame!
+        let mut base_icon = make_fire_icon(0.75);
+        base_icon.corner_radii = [0.125, 0.375, 0.1875, 0.4375]; // permanent IconAtlas UV tile
+        for (scroll_dx, scroll_dy, touch_x, touch_y) in [
+            (0.0_f32, -2.0_f32, 50.0_f32, 120.0_f32),
+            (0.0, -17.3, 410.0, 680.0),
+            (42.0, 113.5, 15.0, 25.0),
+        ] {
+            let mut scrolled = base_icon;
+            scrolled.rect[0] += scroll_dx;
+            scrolled.rect[1] += scroll_dy;
+            scrolled.clip_rect[0] += scroll_dx;
+            scrolled.clip_rect[1] += scroll_dy;
+            let other_ptr = Point::new(touch_x, touch_y);
+            for local_y in [-55.0_f32, -28.0, -6.0, 2.0] {
+                for local_x in [14.0_f32, 30.0, 46.0] {
+                    let (c0, a0) = evaluate_sdf_instance_foreground(
+                        &base_icon,
+                        base_icon.rect[0] + local_x,
+                        base_icon.rect[1] + local_y,
+                        ptr,
+                        1.25,
+                    );
+                    let (c1, a1) = evaluate_sdf_instance_foreground(
+                        &scrolled,
+                        scrolled.rect[0] + local_x,
+                        scrolled.rect[1] + local_y,
+                        other_ptr,
+                        1.25,
+                    );
+                    assert!(
+                        (a0 - a1).abs() < 1e-4
+                            && (c0.r - c1.r).abs() < 1e-4
+                            && (c0.g - c1.g).abs() < 1e-4
+                            && (c0.b - c1.b).abs() < 1e-4,
+                        "Scrolling icon by ({}, {}) must keep local flame pixel identical: ({:?}, {}) vs ({:?}, {})",
+                        scroll_dx,
+                        scroll_dy,
+                        c0,
+                        a0,
+                        c1,
+                        a1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fog_and_smoke_speed_curves_and_smoke_color_and_blackness() {
+        // Fog speed: current speed (~1.00x) is near max (~90-91%), user can slow way down
+        assert!((fog_speed_multiplier(0.05) - 0.08).abs() < 0.01);
+        assert!(fog_speed_multiplier(0.50) > 0.45 && fog_speed_multiplier(0.50) < 0.62);
+        assert!((fog_speed_multiplier(0.91) - 1.00).abs() < 0.025);
+        assert!((fog_speed_multiplier(1.00) - 1.10).abs() < 0.01);
+
+        // Smoke speed: current speed (1.00x) sits right at 70%
+        assert!((smoke_speed_multiplier(0.05) - 0.12).abs() < 0.01);
+        assert!((smoke_speed_multiplier(0.70) - 1.00).abs() < 0.015);
+        assert!((smoke_speed_multiplier(1.00) - 1.55).abs() < 0.01);
+
+        let ptr = Point::new(-500.0, -500.0);
+        let make_smoke = |pri: [f32; 3], sec: [f32; 3], blackness: f32, rainbow: bool| {
+            SdfPrimitiveInstance {
+                rect: [0.0, 0.0, 540.0, 720.0],
+                corner_radii: [0.0; 4],
+                clip_rect: [0.0, 0.0, 540.0, 720.0],
+                fill_color_start: [pri[0], pri[1], pri[2], 1.0],
+                fill_color_end: [0.95, 0.65, 1.0, if rainbow { 3.0 } else { 2.0 }],
+                border_color: [sec[0], sec[1], sec[2], 1.0 + blackness],
+                shadow_color: [0.0, 0.0, 0.0, 1.0],
+                params: [
+                    0.0,
+                    0.0,
+                    2.0,
+                    pack_material_and_border(
+                        ShaderMaterialId::GlobalRisingSmoke,
+                        BorderShaderEffect::None,
+                    ),
+                ],
+            }
+        };
+
+        let light_vapor = make_smoke([0.93, 0.95, 0.98], [0.37, 0.41, 0.47], 0.0, false);
+        let pitch_black = make_smoke([0.93, 0.95, 0.98], [0.37, 0.41, 0.47], 1.0, false);
+        let ember_smoke = make_smoke([1.00, 0.48, 0.14], [0.62, 0.18, 0.04], 0.30, false);
+
+        let mut luma_light = 0.0_f32;
+        let mut luma_black = 0.0_f32;
+        let mut ember_rb_diff = 0.0_f32;
+        let mut count = 0_u32;
+        for py in (120..620).step_by(50) {
+            for px in (80..460).step_by(50) {
+                let (cl, al) = evaluate_sdf_instance_foreground(&light_vapor, px as f32, py as f32, ptr, 1.4);
+                let (cb, _) = evaluate_sdf_instance_foreground(&pitch_black, px as f32, py as f32, ptr, 1.4);
+                let (ce, _) = evaluate_sdf_instance_foreground(&ember_smoke, px as f32, py as f32, ptr, 1.4);
+                if al > 0.25 {
+                    luma_light += (cl.r + cl.g + cl.b) / 3.0;
+                    luma_black += (cb.r + cb.g + cb.b) / 3.0;
+                    ember_rb_diff += ce.r - ce.b;
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 20);
+        let avg_light = luma_light / count as f32;
+        let avg_black = luma_black / count as f32;
+        assert!(
+            avg_light > 0.72 && avg_black < 0.14,
+            "0% blackness must be bright vapor ({:.3}) while 100% blackness must be pitch-dark soot ({:.3})",
+            avg_light,
+            avg_black
+        );
+        assert!(
+            ember_rb_diff / count as f32 > 0.32,
+            "Ember-orange smoke colour must strongly tint smoke red/orange over blue"
+        );
     }
 }

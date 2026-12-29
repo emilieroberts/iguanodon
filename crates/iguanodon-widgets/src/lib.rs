@@ -32,9 +32,13 @@ use iguanodon_shaders::{
     SdfPrimitiveInstance, ShaderMaterialId,
 };
 use iguanodon_text::{
-    draw_text_rgba, draw_text_sized_rgba, measure_text_sized_px, CachedFontSet, MultilineTextLayout,
+    draw_text_rgba, draw_text_sized_rgba, measure_text_sized_px, MultilineTextLayout,
 };
 use iguanodon_theme::{InteractionShaderKind, ThemeDescriptor, ThemeId, ThemeMode};
+pub use iguanodon_shaders::{
+    webgl2_uber_fragment_glsl, webgl2_uber_vertex_glsl, FireSimulationLut,
+};
+pub use iguanodon_text::CachedFontSet;
 pub use iguanodon_vk::{GpuImageTexture, VulkanRenderer};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3942,6 +3946,91 @@ pub fn unpack_monarch_flock_meta(border_rgba: u32) -> Option<(u32, bool)> {
     }
 }
 
+/// Bitmask & magic tag packing per-screen snowflake accumulation metadata into `visual.border_rgba`:
+/// - Bits `31,29..26` (`0xBC00_0000`) == `0xA400_0000`: snow overlay metadata present.
+/// - Bit `30` (`0x4000_0000`): `paused` flag.
+/// - Bits `25..24` (`0x0300_0000`): 2-bit `render_mode` (`0` = Full, `1` = CapsOnly, `2` = FallingOnly).
+/// - Bits `23..0` (`0x00FF_FFFF`): 24-bit `flock_seed`.
+pub const SNOW_META_MASK: u32 = 0xBC00_0000;
+pub const SNOW_META_MAGIC: u32 = 0xA400_0000;
+pub const SNOW_PAUSED_BIT: u32 = 0x4000_0000;
+
+#[inline]
+pub fn pack_snow_overlay_meta(flock_seed: u32, paused: bool, render_mode: u32) -> u32 {
+    SNOW_META_MAGIC
+        | if paused { SNOW_PAUSED_BIT } else { 0 }
+        | ((render_mode & 0x3) << 24)
+        | (flock_seed & 0x00FF_FFFF)
+}
+
+#[inline]
+pub fn unpack_snow_overlay_meta(border_rgba: u32) -> Option<(u32, bool, u32)> {
+    if (border_rgba & SNOW_META_MASK) == SNOW_META_MAGIC {
+        let paused = (border_rgba & SNOW_PAUSED_BIT) != 0;
+        let mode = (border_rgba >> 24) & 0x3;
+        let seed = border_rgba & 0x00FF_FFFF;
+        Some((seed, paused, mode))
+    } else {
+        None
+    }
+}
+
+/// Bitmask & magic tag packing per-page swallow flock metadata into `visual.border_rgba`:
+/// - Bits `31,29..24` (`0xBF00_0000`) == `0xA800_0000`: per-page swallow metadata present.
+/// - Bit `30` (`0x4000_0000`): `is_current_page` flag (`true` on the currently centered Home page).
+/// - Bits `23..0` (`0x00FF_FFFF`): 24-bit `page_index`.
+pub const SWALLOW_META_MASK: u32 = 0xBF00_0000;
+pub const SWALLOW_META_MAGIC: u32 = 0xA800_0000;
+pub const SWALLOW_CURRENT_BIT: u32 = 0x4000_0000;
+
+#[inline]
+pub fn pack_swallow_page_meta(page_index: i32, is_current_page: bool) -> u32 {
+    SWALLOW_META_MAGIC
+        | if is_current_page { SWALLOW_CURRENT_BIT } else { 0 }
+        | ((page_index.max(0) as u32) & 0x00FF_FFFF)
+}
+
+#[inline]
+pub fn unpack_swallow_page_meta(border_rgba: u32) -> Option<(i32, bool)> {
+    if (border_rgba & SWALLOW_META_MASK) == SWALLOW_META_MAGIC {
+        let is_current = (border_rgba & SWALLOW_CURRENT_BIT) != 0;
+        let page_idx = (border_rgba & 0x00FF_FFFF) as i32;
+        Some((page_idx, is_current))
+    } else {
+        None
+    }
+}
+
+/// Bitmask & magic tag packing per-screen 3D heart overlay metadata into `visual.border_rgba`:
+/// - Bits `31,29..26` (`0xBC00_0000`) == `0xAC00_0000`: heart overlay metadata present.
+/// - Bit `30` (`0x4000_0000`): `paused` flag.
+/// - Bits `25..24` (`0x0300_0000`): 2-bit `depth_layer` (`0` = All, `1` = BehindIcons, `2` = InFrontOfIcons).
+/// - Bits `23..0` (`0x00FF_FFFF`): 24-bit `flock_seed`.
+pub const HEART_META_MASK: u32 = 0xBC00_0000;
+pub const HEART_META_MAGIC: u32 = 0xAC00_0000;
+pub const HEART_PAUSED_BIT: u32 = 0x4000_0000;
+
+#[inline]
+pub fn pack_heart_overlay_meta(flock_seed: u32, paused: bool, depth_layer: u32) -> u32 {
+    HEART_META_MAGIC
+        | if paused { HEART_PAUSED_BIT } else { 0 }
+        | ((depth_layer & 0x3) << 24)
+        | (flock_seed & 0x00FF_FFFF)
+}
+
+#[inline]
+pub fn unpack_heart_overlay_meta(border_rgba: u32) -> Option<(u32, bool, u32)> {
+    if (border_rgba & HEART_META_MASK) == HEART_META_MAGIC {
+        let paused = (border_rgba & HEART_PAUSED_BIT) != 0;
+        let layer = (border_rgba >> 24) & 0x3;
+        let seed = border_rgba & 0x00FF_FFFF;
+        Some((seed, paused, layer))
+    } else {
+        unpack_monarch_flock_meta(border_rgba)
+            .map(|(seed, paused)| (seed, paused, iguanodon_shaders::hearts::HEART_LAYER_ALL))
+    }
+}
+
 /// Retained scene graph managed by Kotlin's `IguanodonApplier` (`AbstractApplier<IguanodonNode>`).
 #[derive(Debug, Clone)]
 pub struct ApplierSceneGraph {
@@ -3960,6 +4049,16 @@ pub struct ApplierSceneGraph {
     /// Advances only while a screen's monarch overlay is visible & unpaused, pauses while 1 screen
     /// off-screen or covered by a modal, and evicts automatically when unmounted >= 2 screens away.
     pub monarch_flock_clocks: std::collections::HashMap<u32, f32>,
+    /// Retained physical snowflake & per-icon 8-bin landed-snow simulation state.
+    pub snow_sim: iguanodon_shaders::snowflakes::SnowSimulationState,
+    /// Retained buoyant 3D Valentine's heart simulation state (with ~15% icon bump-around).
+    pub heart_sim: iguanodon_shaders::hearts::HeartSimulationState,
+    /// Retained crystalline windowpane frost fern simulation state (slow growth & sublimation).
+    pub frost_sim: iguanodon_shaders::frost::FrostSimulationState,
+    /// Latches `(episode_index, anchor_page_index)` for the currently active swallow flock pass so
+    /// switching pages keeps the active swallows pinned to their starting page (while allowing birds
+    /// that fly across `x < 0` or `x > w` to cross seamlessly onto neighboring pages!).
+    pub swallow_episode_anchor: Option<(u32, i32)>,
     /// Shelf-packed multi-image RGBA8 icon/bitmap texture atlas bound to Vulkan `binding = 4`.
     pub image_atlas: DynamicImageAtlas,
     /// When `true`, omits the opaque theme background quad and clears to `Color::TRANSPARENT`
@@ -3992,6 +4091,10 @@ impl ApplierSceneGraph {
             scroll_overshoot_spring: SpringValue::new(0.0, SpringSpec::new(0.42, 420.0)),
             smoking_nodes: std::collections::HashMap::new(),
             monarch_flock_clocks: std::collections::HashMap::new(),
+            snow_sim: iguanodon_shaders::snowflakes::SnowSimulationState::new(),
+            heart_sim: iguanodon_shaders::hearts::HeartSimulationState::new(),
+            frost_sim: iguanodon_shaders::frost::FrostSimulationState::new(),
+            swallow_episode_anchor: None,
             image_atlas: DynamicImageAtlas::default(),
             transparent_backdrop: false,
             shader_time_sec: 0.0,
@@ -4030,30 +4133,171 @@ impl ApplierSceneGraph {
             *smoke_age < 0.75
         });
 
-        let mut mounted_flocks: Vec<(u32, bool)> = Vec::new();
+        let mut mounted_flocks: Vec<(u32, bool, f32)> = Vec::new();
         self.collect_mounted_monarch_flocks(self.root_id, 1.0, 0.0, &mut mounted_flocks);
         if !mounted_flocks.is_empty() {
             let step_dt = dt.max(0.0);
-            for &(seed, active) in &mounted_flocks {
+            for &(seed, active, rate) in &mounted_flocks {
                 let clock = self.monarch_flock_clocks.entry(seed).or_insert(0.0);
                 if active && step_dt > 0.0 {
-                    *clock += step_dt;
+                    *clock += step_dt * rate;
                 }
             }
             // Evict any home-screen flock that has been lazy-unmounted (>= 2 screens away).
             // Note: when `mounted_flocks` is temporarily empty (e.g. App Drawer / Settings modal open),
             // resident clocks stay paused rather than evicted so returning to Home resumes in place.
             self.monarch_flock_clocks
-                .retain(|k, _| mounted_flocks.iter().any(|(s, _)| s == k));
+                .retain(|k, _| mounted_flocks.iter().any(|(s, _, _)| s == k));
+        }
+
+        let root_b = self
+            .nodes
+            .get(&self.root_id)
+            .map(|n| n.bounds)
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, 540.0, 1160.0));
+        let root_vw = if root_b.width > 10.0 {
+            root_b.width
+        } else {
+            540.0
+        };
+        let root_vh = if root_b.height > 10.0 {
+            root_b.height
+        } else {
+            1160.0
+        };
+
+        let mut snow_screens: Vec<iguanodon_shaders::snowflakes::SnowScreenInput> = Vec::new();
+        let mut fallback_caps_params: Option<iguanodon_shaders::snowflakes::SnowflakeParams> = None;
+        let mut active_snow_shelves: Vec<iguanodon_shaders::snowflakes::SnowIconShelf> = Vec::new();
+        let mut resident_snow_seeds: Vec<u32> = Vec::new();
+        let mut any_snow_mounted = false;
+        let mut other_atmo_mounted = false;
+        self.collect_mounted_snow_simulation_inputs(
+            self.root_id,
+            1.0,
+            0.0,
+            root_vw,
+            root_vh,
+            &mut any_snow_mounted,
+            &mut snow_screens,
+            &mut fallback_caps_params,
+            &mut active_snow_shelves,
+            &mut resident_snow_seeds,
+            &mut other_atmo_mounted,
+        );
+        if any_snow_mounted {
+            if snow_screens.is_empty() && !active_snow_shelves.is_empty() {
+                if let Some(fp) = fallback_caps_params {
+                    snow_screens.push(iguanodon_shaders::snowflakes::SnowScreenInput {
+                        flock_seed: active_snow_shelves[0].flock_seed,
+                        overlay_rect: [0.0, 0.0, root_vw, root_vh],
+                        params: iguanodon_shaders::snowflakes::SnowflakeParams {
+                            render_mode: iguanodon_shaders::snowflakes::RENDER_MODE_FULL,
+                            ..fp
+                        },
+                        active: true,
+                        can_feed_shared_chrome: true,
+                    });
+                }
+            }
+            if !snow_screens.is_empty() || !resident_snow_seeds.is_empty() {
+                self.snow_sim.step_screens(
+                    dt.max(0.0),
+                    &snow_screens,
+                    &active_snow_shelves,
+                    &resident_snow_seeds,
+                );
+            }
+        } else if other_atmo_mounted {
+            // User switched away from Snowflakes to a different global shader: clear landed snow piles.
+            self.snow_sim.clear();
+        }
+
+        // Per-page Swallow flock episode anchoring: latch `anchor_page_idx` to the currently
+        // active Home page whenever a new flock episode begins, and hold that anchor locked for
+        // the entire episode so switching pages keeps the active swallows pinned to their page
+        // (while birds crossing `x < 0` or `x > w` fly onto neighboring pages).
+        if let Some((sw_params, current_page_idx)) = self.find_mounted_swallows_context() {
+            match iguanodon_shaders::swallows::current_swallow_episode(
+                self.shader_time_sec,
+                &sw_params,
+            ) {
+                Some(ep) => {
+                    if self.swallow_episode_anchor.map(|(e, _)| e) != Some(ep) {
+                        self.swallow_episode_anchor = Some((ep, current_page_idx));
+                    }
+                }
+                None => {
+                    self.swallow_episode_anchor = None;
+                }
+            }
+        } else if any_snow_mounted || other_atmo_mounted {
+            self.swallow_episode_anchor = None;
+        }
+
+        let mut heart_screens: Vec<iguanodon_shaders::hearts::HeartScreenInput> = Vec::new();
+        let mut active_heart_shelves: Vec<iguanodon_shaders::snowflakes::SnowIconShelf> = Vec::new();
+        let mut resident_heart_seeds: Vec<u32> = Vec::new();
+        let mut any_hearts_mounted = false;
+        self.collect_mounted_heart_simulation_inputs(
+            self.root_id,
+            1.0,
+            0.0,
+            root_vw,
+            root_vh,
+            &mut any_hearts_mounted,
+            &mut heart_screens,
+            &mut active_heart_shelves,
+            &mut resident_heart_seeds,
+        );
+        if any_hearts_mounted {
+            if !heart_screens.is_empty() || !resident_heart_seeds.is_empty() {
+                self.heart_sim.step_screens(
+                    dt.max(0.0),
+                    &heart_screens,
+                    &active_heart_shelves,
+                    &resident_heart_seeds,
+                );
+            }
+        } else if any_snow_mounted || other_atmo_mounted {
+            self.heart_sim.clear();
+        }
+
+        let mut frost_screens: Vec<iguanodon_shaders::frost::FrostScreenInput> = Vec::new();
+        let mut resident_frost_seeds: Vec<u32> = Vec::new();
+        let mut any_frost_mounted = false;
+        self.collect_mounted_frost_simulation_inputs(
+            self.root_id,
+            1.0,
+            0.0,
+            root_vw,
+            root_vh,
+            &mut any_frost_mounted,
+            &mut frost_screens,
+            &mut resident_frost_seeds,
+        );
+        if any_frost_mounted {
+            if !frost_screens.is_empty() || !resident_frost_seeds.is_empty() {
+                self.frost_sim
+                    .step_screens(dt.max(0.0), &frost_screens, &resident_frost_seeds);
+            }
+        } else if any_snow_mounted || other_atmo_mounted {
+            self.frost_sim.clear();
         }
     }
 
-    fn collect_mounted_monarch_flocks(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mounted_heart_simulation_inputs(
         &self,
         node_id: u64,
         inherited_alpha: f32,
         inherited_rot_y: f32,
-        out: &mut Vec<(u32, bool)>,
+        fallback_vw: f32,
+        fallback_vh: f32,
+        any_hearts_mounted: &mut bool,
+        heart_screens: &mut Vec<iguanodon_shaders::hearts::HeartScreenInput>,
+        active_shelves: &mut Vec<iguanodon_shaders::snowflakes::SnowIconShelf>,
+        resident_seeds: &mut Vec<u32>,
     ) {
         let Some(node) = self.nodes.get(&node_id) else {
             return;
@@ -4062,13 +4306,505 @@ impl ApplierSceneGraph {
         let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
         let front_facing =
             eff_rot_y.abs() < 0.0005 || iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y);
-        if node.shader.shader_id == ShaderMaterialId::GlobalMonarchButterflies as u8 {
+        if node.shader.shader_id == ShaderMaterialId::GlobalHearts as u8 {
+            let (seed, paused, depth_layer) = unpack_heart_overlay_meta(node.visual.border_rgba)
+                .unwrap_or((0, false, iguanodon_shaders::hearts::HEART_LAYER_ALL));
+            let active = !paused && eff_alpha > 0.05 && front_facing;
+            if depth_layer == iguanodon_shaders::hearts::HEART_LAYER_SHELVES_ONLY {
+                if active && eff_alpha >= 0.35 {
+                    let shelves = self.collect_sibling_snow_shelves(node_id, seed, 16.0, 3.6);
+                    for sh in shelves {
+                        if active_shelves.len() < iguanodon_shaders::snowflakes::MAX_ICON_CAPS
+                            && !active_shelves
+                                .iter()
+                                .any(|e| e.flock_seed == sh.flock_seed && e.shelf_id == sh.shelf_id)
+                        {
+                            active_shelves.push(sh);
+                        }
+                    }
+                }
+            } else {
+                *any_hearts_mounted = true;
+                if !resident_seeds.contains(&seed) {
+                    resident_seeds.push(seed);
+                }
+                let (pri_rgb, sec_rgb, rainbow) = Self::extract_heart_colors_from_node(node);
+                let icon_bump_chance = if node.visual.corner_radius >= 0.99 {
+                    (node.visual.corner_radius - 1.0).clamp(0.0, 1.0)
+                } else {
+                    iguanodon_shaders::hearts::DEFAULT_ICON_BUMP_CHANCE
+                };
+                let params = iguanodon_shaders::hearts::HeartParams {
+                    speed: if node.shader.p0 > 0.01 {
+                        node.shader.p0.clamp(0.15, 1.0)
+                    } else {
+                        0.50
+                    },
+                    density: node.shader.p1.clamp(0.10, 1.0),
+                    wind: node.shader.p2.clamp(0.0, 1.0),
+                    size_scale: if node.shader.p3 > 0.05 {
+                        node.shader.p3.clamp(0.50, 1.70)
+                    } else {
+                        1.0
+                    },
+                    icon_bump_chance,
+                    primary_rgb: pri_rgb,
+                    secondary_rgb: sec_rgb,
+                    rainbow_cycle: rainbow,
+                };
+                let b = node.bounds;
+                let overlay_rect = if b.width > 10.0 && b.height > 10.0 {
+                    b.to_array()
+                } else {
+                    [0.0, 0.0, fallback_vw, fallback_vh]
+                };
+                if let Some(existing) = heart_screens.iter_mut().find(|s| s.flock_seed == seed) {
+                    if active {
+                        existing.active = true;
+                        existing.overlay_rect = overlay_rect;
+                        existing.params = params;
+                    }
+                } else {
+                    heart_screens.push(iguanodon_shaders::hearts::HeartScreenInput {
+                        flock_seed: seed,
+                        overlay_rect,
+                        params,
+                        active,
+                    });
+                }
+                if active
+                    && depth_layer != iguanodon_shaders::hearts::HEART_LAYER_BEHIND_ICONS
+                    && eff_alpha >= 0.35
+                {
+                    let shelves = self.collect_sibling_snow_shelves(node_id, seed, 16.0, 3.6);
+                    for sh in shelves {
+                        if active_shelves.len() < iguanodon_shaders::snowflakes::MAX_ICON_CAPS
+                            && !active_shelves
+                                .iter()
+                                .any(|e| e.flock_seed == sh.flock_seed && e.shelf_id == sh.shelf_id)
+                        {
+                            active_shelves.push(sh);
+                        }
+                    }
+                }
+            }
+        }
+        for &cid in &node.children {
+            self.collect_mounted_heart_simulation_inputs(
+                cid,
+                eff_alpha,
+                eff_rot_y,
+                fallback_vw,
+                fallback_vh,
+                any_hearts_mounted,
+                heart_screens,
+                active_shelves,
+                resident_seeds,
+            );
+        }
+    }
+
+    fn extract_heart_colors_from_node(node: &ApplierNode) -> ([f32; 3], [f32; 3], bool) {
+        let (pri_rgb, rainbow) = if node.visual.bg_rgba != 0 {
+            let c = Color::from_argb(node.visual.bg_rgba);
+            ([c.r, c.g, c.b], c.a < 0.75)
+        } else {
+            ([1.00, 0.00, 0.00], false)
+        };
+        let sec_rgb = if node.visual.border_rgba != 0
+            && unpack_heart_overlay_meta(node.visual.border_rgba).is_none()
+        {
+            let sc = Color::from_argb(node.visual.border_rgba);
+            [sc.r, sc.g, sc.b]
+        } else if node.visual.border_w >= 1.0 {
+            let rgb24 = (node.visual.border_w - 1.0).round().max(0.0) as u32;
+            [
+                ((rgb24 >> 16) & 0xFF) as f32 / 255.0,
+                ((rgb24 >> 8) & 0xFF) as f32 / 255.0,
+                (rgb24 & 0xFF) as f32 / 255.0,
+            ]
+        } else {
+            [
+                (pri_rgb[0] * 0.56).clamp(0.0, 1.0),
+                (pri_rgb[1] * 0.35).clamp(0.0, 1.0),
+                (pri_rgb[2] * 0.56).clamp(0.0, 1.0),
+            ]
+        };
+        (pri_rgb, sec_rgb, rainbow)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mounted_frost_simulation_inputs(
+        &self,
+        node_id: u64,
+        inherited_alpha: f32,
+        inherited_rot_y: f32,
+        fallback_vw: f32,
+        fallback_vh: f32,
+        any_frost_mounted: &mut bool,
+        frost_screens: &mut Vec<iguanodon_shaders::frost::FrostScreenInput>,
+        resident_seeds: &mut Vec<u32>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
+        let front_facing =
+            eff_rot_y.abs() < 0.0005 || iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y);
+        if node.shader.shader_id == ShaderMaterialId::GlobalFrost as u8 {
+            *any_frost_mounted = true;
+            let (seed, paused) =
+                unpack_monarch_flock_meta(node.visual.border_rgba).unwrap_or((0, false));
+            if !resident_seeds.contains(&seed) {
+                resident_seeds.push(seed);
+            }
+            let active = !paused && eff_alpha > 0.05 && front_facing;
+            let params = Self::extract_frost_params_from_node(node);
+            let b = node.bounds;
+            let overlay_rect = if b.width > 10.0 && b.height > 10.0 {
+                b.to_array()
+            } else {
+                [0.0, 0.0, fallback_vw, fallback_vh]
+            };
+            if let Some(existing) = frost_screens.iter_mut().find(|s| s.flock_seed == seed) {
+                if active {
+                    existing.active = true;
+                    existing.overlay_rect = overlay_rect;
+                    existing.params = params;
+                }
+            } else {
+                frost_screens.push(iguanodon_shaders::frost::FrostScreenInput {
+                    flock_seed: seed,
+                    overlay_rect,
+                    params,
+                    active,
+                });
+            }
+        }
+        for &cid in &node.children {
+            self.collect_mounted_frost_simulation_inputs(
+                cid,
+                eff_alpha,
+                eff_rot_y,
+                fallback_vw,
+                fallback_vh,
+                any_frost_mounted,
+                frost_screens,
+                resident_seeds,
+            );
+        }
+    }
+
+    fn extract_frost_params_from_node(
+        node: &ApplierNode,
+    ) -> iguanodon_shaders::frost::FrostParams {
+        let (pri_rgb, rainbow) = if node.visual.bg_rgba != 0 {
+            let c = Color::from_argb(node.visual.bg_rgba);
+            ([c.r, c.g, c.b], c.a < 0.75)
+        } else {
+            ([0.97, 0.98, 1.00], false)
+        };
+        let sec_rgb = if node.visual.border_rgba != 0
+            && unpack_monarch_flock_meta(node.visual.border_rgba).is_none()
+        {
+            let sc = Color::from_argb(node.visual.border_rgba);
+            [sc.r, sc.g, sc.b]
+        } else if node.visual.border_w >= 1.0 {
+            let rgb24 = (node.visual.border_w - 1.0).round().max(0.0) as u32;
+            [
+                ((rgb24 >> 16) & 0xFF) as f32 / 255.0,
+                ((rgb24 >> 8) & 0xFF) as f32 / 255.0,
+                (rgb24 & 0xFF) as f32 / 255.0,
+            ]
+        } else {
+            [0.34, 0.37, 0.42]
+        };
+        let translucency = if node.visual.corner_radius >= 0.99 {
+            (node.visual.corner_radius - 1.0).clamp(0.15, 0.90)
+        } else {
+            iguanodon_shaders::frost::DEFAULT_FROST_TRANSLUCENCY
+        };
+        iguanodon_shaders::frost::FrostParams {
+            intensity: if node.shader.p0 > 0.01 {
+                node.shader.p0.clamp(0.15, 1.0)
+            } else {
+                0.38
+            },
+            growth_rate: if node.shader.p1 > 0.01 {
+                node.shader.p1.clamp(0.10, 1.0)
+            } else {
+                0.35
+            },
+            melt_rate: node.shader.p2.clamp(0.0, 1.0),
+            translucency,
+            size_scale: if node.shader.p3 > 0.05 {
+                node.shader.p3.clamp(0.50, 1.70)
+            } else {
+                1.0
+            },
+            primary_rgb: pri_rgb,
+            secondary_rgb: sec_rgb,
+            rainbow_cycle: rainbow,
+        }
+    }
+
+    fn find_mounted_swallows_context(
+        &self,
+    ) -> Option<(iguanodon_shaders::swallows::SwallowParams, i32)> {
+        let mut best: Option<(iguanodon_shaders::swallows::SwallowParams, i32, i32)> = None;
+        self.collect_mounted_swallows_context(self.root_id, 1.0, &mut best);
+        best.map(|(p, idx, _)| (p, idx))
+    }
+
+    fn collect_mounted_swallows_context(
+        &self,
+        node_id: u64,
+        inherited_alpha: f32,
+        best: &mut Option<(iguanodon_shaders::swallows::SwallowParams, i32, i32)>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        if eff_alpha <= 0.01 {
+            return;
+        }
+        if node.shader.shader_id == ShaderMaterialId::GlobalSwallows as u8 {
+            let spd = if node.shader.p0 > 0.01 {
+                node.shader.p0.clamp(0.15, 1.0)
+            } else {
+                0.45
+            };
+            let bcs = if node.shader.p3 > 0.05 {
+                node.shader.p3.clamp(0.50, 1.70)
+            } else {
+                1.0
+            };
+            let params = iguanodon_shaders::swallows::SwallowParams {
+                speed: spd,
+                flock_density: node.shader.p1.clamp(0.10, 1.0),
+                frequency: node.shader.p2.clamp(0.0, 1.0),
+                bird_count_scale: bcs,
+            };
+            let (page_idx, is_curr) =
+                unpack_swallow_page_meta(node.visual.border_rgba).unwrap_or((0, true));
+            let score = (if is_curr { 100_000 } else { 0 })
+                + (eff_alpha * 1_000.0) as i32
+                - (node.bounds.x.abs() as i32);
+            if best.map(|(_, _, s)| score > s).unwrap_or(true) {
+                *best = Some((params, page_idx, score));
+            }
+        }
+        for &cid in &node.children {
+            self.collect_mounted_swallows_context(cid, eff_alpha, best);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mounted_snow_simulation_inputs(
+        &self,
+        node_id: u64,
+        inherited_alpha: f32,
+        inherited_rot_y: f32,
+        fallback_vw: f32,
+        fallback_vh: f32,
+        any_snow_mounted: &mut bool,
+        snow_screens: &mut Vec<iguanodon_shaders::snowflakes::SnowScreenInput>,
+        fallback_caps_params: &mut Option<iguanodon_shaders::snowflakes::SnowflakeParams>,
+        active_shelves: &mut Vec<iguanodon_shaders::snowflakes::SnowIconShelf>,
+        resident_seeds: &mut Vec<u32>,
+        other_atmo_mounted: &mut bool,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
+        let front_facing =
+            eff_rot_y.abs() < 0.0005 || iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y);
+        if node.shader.shader_id == ShaderMaterialId::GlobalSnowflakes as u8 {
+            *any_snow_mounted = true;
+            let (seed, paused, render_mode) = unpack_snow_overlay_meta(node.visual.border_rgba)
+                .unwrap_or((0, false, iguanodon_shaders::snowflakes::RENDER_MODE_FULL));
+            if !resident_seeds.contains(&seed) {
+                resident_seeds.push(seed);
+            }
+            let melt_s = if node.shader.p0 > 0.01 {
+                node.shader.p0.clamp(0.10, 1.0)
+            } else {
+                0.55
+            };
+            let dens = node.shader.p1.clamp(0.10, 1.0);
+            let wnd = node.shader.p2.clamp(0.0, 1.0);
+            let sz = if node.shader.p3 > 0.05 {
+                node.shader.p3.clamp(0.50, 1.70)
+            } else {
+                1.0
+            };
+            let candidate = iguanodon_shaders::snowflakes::SnowflakeParams {
+                melt_setting: melt_s,
+                density: dens,
+                wind: wnd,
+                size_scale: sz,
+                render_mode,
+            };
+            let b = node.bounds;
+            let overlay_rect = if b.width > 10.0 && b.height > 10.0 {
+                b.to_array()
+            } else {
+                [0.0, 0.0, fallback_vw, fallback_vh]
+            };
+            let active = !paused && eff_alpha > 0.05 && front_facing;
+            if active && fallback_caps_params.is_none() {
+                *fallback_caps_params = Some(candidate);
+            }
+            let can_feed_shared_chrome = active
+                && overlay_rect[0].abs() < overlay_rect[2].max(200.0) * 0.30
+                && eff_rot_y.abs() < 0.35;
+
+            if render_mode != iguanodon_shaders::snowflakes::RENDER_MODE_CAPS_ONLY {
+                if let Some(existing) = snow_screens.iter_mut().find(|s| s.flock_seed == seed) {
+                    if active {
+                        existing.active = true;
+                        existing.overlay_rect = overlay_rect;
+                        existing.params = candidate;
+                        existing.can_feed_shared_chrome |= can_feed_shared_chrome;
+                    }
+                } else {
+                    snow_screens.push(iguanodon_shaders::snowflakes::SnowScreenInput {
+                        flock_seed: seed,
+                        overlay_rect,
+                        params: candidate,
+                        active,
+                        can_feed_shared_chrome,
+                    });
+                }
+            }
+
+            if active
+                && render_mode != iguanodon_shaders::snowflakes::RENDER_MODE_FALLING_ONLY
+                && eff_alpha >= 0.35
+            {
+                let shelves = self.collect_sibling_snow_shelves(node_id, seed, 12.0, 3.0);
+                for sh in shelves {
+                    if active_shelves.len() < iguanodon_shaders::snowflakes::MAX_ICON_CAPS
+                        && !active_shelves
+                            .iter()
+                            .any(|e| e.flock_seed == sh.flock_seed && e.shelf_id == sh.shelf_id)
+                    {
+                        active_shelves.push(sh);
+                    }
+                }
+            }
+        } else if (17..=27).contains(&node.shader.shader_id) {
+            *other_atmo_mounted = true;
+        }
+        for &cid in &node.children {
+            self.collect_mounted_snow_simulation_inputs(
+                cid,
+                eff_alpha,
+                eff_rot_y,
+                fallback_vw,
+                fallback_vh,
+                any_snow_mounted,
+                snow_screens,
+                fallback_caps_params,
+                active_shelves,
+                resident_seeds,
+                other_atmo_mounted,
+            );
+        }
+    }
+
+    fn extract_atmo_clock_rate_from_node(node: &ApplierNode) -> f32 {
+        if node.shader.shader_id == ShaderMaterialId::GlobalFog as u8 {
+            if node.visual.corner_radius >= 0.99 {
+                let s = (node.visual.corner_radius - 1.0).clamp(0.05, 1.00);
+                iguanodon_shaders::fog_speed_multiplier(s)
+            } else {
+                1.0
+            }
+        } else if node.shader.shader_id == ShaderMaterialId::GlobalRisingSmoke as u8 {
+            if node.visual.corner_radius >= 9.5 {
+                let raw = (node.visual.corner_radius - 10.0).round().max(0.0) as u32;
+                let s = ((raw / 2000) as f32 * 0.001).clamp(0.05, 1.00);
+                iguanodon_shaders::smoke_speed_multiplier(s)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        }
+    }
+
+    fn extract_smoke_style_from_node(
+        node: &ApplierNode,
+    ) -> Option<([f32; 3], [f32; 3], f32, bool)> {
+        if node.visual.bg_rgba == 0
+            && node.visual.corner_radius < 9.5
+            && node.visual.border_w < 1.0
+        {
+            return None;
+        }
+        let (pri_rgb, rainbow) = if node.visual.bg_rgba != 0 {
+            let c = Color::from_argb(node.visual.bg_rgba);
+            ([c.r, c.g, c.b], c.a < 0.75)
+        } else {
+            ([0.925, 0.949, 0.980], false)
+        };
+        let sec_rgb = if node.visual.border_rgba != 0
+            && unpack_monarch_flock_meta(node.visual.border_rgba).is_none()
+        {
+            let sc = Color::from_argb(node.visual.border_rgba);
+            [sc.r, sc.g, sc.b]
+        } else if node.visual.border_w >= 1.0 {
+            let rgb24 = (node.visual.border_w - 1.0).round().max(0.0) as u32;
+            [
+                ((rgb24 >> 16) & 0xFF) as f32 / 255.0,
+                ((rgb24 >> 8) & 0xFF) as f32 / 255.0,
+                (rgb24 & 0xFF) as f32 / 255.0,
+            ]
+        } else {
+            [0.365, 0.408, 0.471]
+        };
+        let blackness = if node.visual.corner_radius >= 9.5 {
+            let raw = (node.visual.corner_radius - 10.0).round().max(0.0) as u32;
+            ((raw % 2000) as f32 * 0.001).clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        Some((pri_rgb, sec_rgb, blackness, rainbow))
+    }
+
+    fn collect_mounted_monarch_flocks(
+        &self,
+        node_id: u64,
+        inherited_alpha: f32,
+        inherited_rot_y: f32,
+        out: &mut Vec<(u32, bool, f32)>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
+        let front_facing =
+            eff_rot_y.abs() < 0.0005 || iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y);
+        if (17..=20).contains(&node.shader.shader_id)
+            || node.shader.shader_id == ShaderMaterialId::GlobalMonarchButterflies as u8
+            || node.shader.shader_id == ShaderMaterialId::GlobalFireflies as u8
+        {
             if let Some((seed, paused)) = unpack_monarch_flock_meta(node.visual.border_rgba) {
                 let active = !paused && eff_alpha > 0.004 && front_facing;
-                if let Some(existing) = out.iter_mut().find(|(s, _)| *s == seed) {
-                    existing.1 |= active;
+                let rate = Self::extract_atmo_clock_rate_from_node(node);
+                if let Some(existing) = out.iter_mut().find(|(s, _, _)| *s == seed) {
+                    if active {
+                        existing.1 = true;
+                        existing.2 = rate;
+                    }
                 } else {
-                    out.push((seed, active));
+                    out.push((seed, active, rate));
                 }
             }
         }
@@ -4143,6 +4879,10 @@ impl ApplierSceneGraph {
         self.focused_node_id = None;
         self.active_drag_node_id = None;
         self.monarch_flock_clocks.clear();
+        self.heart_sim.clear();
+        self.frost_sim.clear();
+        self.swallow_episode_anchor = None;
+        self.snow_sim.clear();
     }
 
     /// Recomputes layout bounds (`Rect`) across the retained `ApplierSceneGraph` for hit-testing.
@@ -4915,6 +5655,165 @@ impl ApplierSceneGraph {
         }
     }
 
+    fn collect_sibling_snow_shelves(
+        &self,
+        overlay_node_id: u64,
+        flock_seed: u32,
+        fallback_radius: f32,
+        fallback_exp_p: f32,
+    ) -> Vec<iguanodon_shaders::snowflakes::SnowIconShelf> {
+        let Some(overlay_node) = self.nodes.get(&overlay_node_id) else {
+            return Vec::new();
+        };
+        let Some(parent_id) = overlay_node.parent_id else {
+            return Vec::new();
+        };
+        let Some(parent) = self.nodes.get(&parent_id) else {
+            return Vec::new();
+        };
+        let unbounded_clip = Rect::new(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+        let mut shelves = Vec::new();
+        for &sib_id in &parent.children {
+            if sib_id == overlay_node_id {
+                break;
+            }
+            self.collect_snow_shelves_in_subtree(
+                sib_id,
+                flock_seed,
+                unbounded_clip,
+                1.0,
+                fallback_radius,
+                fallback_exp_p,
+                &mut shelves,
+            );
+        }
+        shelves
+    }
+
+    fn subtree_has_icon_atlas(&self, node_id: u64) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if node.image_hash.is_some() {
+            return true;
+        }
+        node.children.iter().any(|&cid| self.subtree_has_icon_atlas(cid))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_snow_shelves_in_subtree(
+        &self,
+        node_id: u64,
+        flock_seed: u32,
+        internal_clip: Rect,
+        inherited_alpha: f32,
+        fallback_radius: f32,
+        fallback_exp_p: f32,
+        out_shelves: &mut Vec<iguanodon_shaders::snowflakes::SnowIconShelf>,
+    ) {
+        if out_shelves.len() >= iguanodon_shaders::snowflakes::MAX_ICON_CAPS {
+            return;
+        }
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        if eff_alpha <= 0.004 {
+            return;
+        }
+        let b = node.bounds;
+        if b.width <= 0.5 || b.height <= 0.5 {
+            return;
+        }
+        let next_clip = if node.visual.clip != 0 || node.scroll_axis != 0 {
+            let vis = internal_clip.intersect(&b);
+            if vis.width <= 0.5 || vis.height <= 0.5 {
+                return;
+            }
+            vis
+        } else {
+            internal_clip
+        };
+
+        if b.width >= 26.0 && b.height >= 26.0 && eff_alpha >= 0.5 {
+            // 1. Direct app icon (`IconAtlas`)
+            if node
+                .image_hash
+                .and_then(|h| self.image_atlas.entries.get(&h))
+                .is_some()
+            {
+                let radius = if node.visual.corner_radius > 0.0 {
+                    node.visual.corner_radius
+                } else {
+                    fallback_radius
+                };
+                let exp_p = if node.shader.shader_id == ShaderMaterialId::IconAtlas as u8
+                    && node.shader.p1 >= 1.0
+                {
+                    node.shader.p1.clamp(1.0, 24.0)
+                } else {
+                    fallback_exp_p
+                };
+                let seed = (node_id as u32)
+                    ^ ((b.x.round() as i32 as u32).wrapping_mul(31))
+                    ^ ((b.y.round() as i32 as u32).wrapping_mul(17));
+                out_shelves.push(iguanodon_shaders::snowflakes::SnowIconShelf {
+                    flock_seed,
+                    shelf_id: node_id,
+                    rect: b.to_array(),
+                    corner_radius: radius,
+                    exponent_p: exp_p,
+                    seed,
+                });
+                return;
+            }
+
+            // 2. Folder cover glass tile (square-ish container wrapping mini-icons):
+            // pile snow on the outer folder top edge rather than inside its 2x2 preview grid!
+            let aspect = b.width / b.height.max(1.0);
+            let is_folder_tile = b.width <= 168.0
+                && b.height <= 168.0
+                && (0.55..=1.80).contains(&aspect)
+                && (node.visual.bg_rgba != 0 || node.visual.border_w > 0.0)
+                && !node.children.is_empty()
+                && self.subtree_has_icon_atlas(node_id);
+            if is_folder_tile {
+                let radius = if node.visual.corner_radius > 0.0 {
+                    node.visual.corner_radius
+                } else {
+                    fallback_radius
+                };
+                let exp_p = if node.shader.p2 >= 5.5 {
+                    node.shader.p2.clamp(5.5, 24.0)
+                } else {
+                    fallback_exp_p
+                };
+                let seed = (node_id as u32) ^ 0x5F37_59DF;
+                out_shelves.push(iguanodon_shaders::snowflakes::SnowIconShelf {
+                    flock_seed,
+                    shelf_id: node_id,
+                    rect: b.to_array(),
+                    corner_radius: radius,
+                    exponent_p: exp_p,
+                    seed,
+                });
+                return;
+            }
+        }
+
+        for &cid in &node.children {
+            self.collect_snow_shelves_in_subtree(
+                cid,
+                flock_seed,
+                next_clip,
+                eff_alpha,
+                fallback_radius,
+                fallback_exp_p,
+                out_shelves,
+            );
+        }
+    }
+
     fn emit_node_gpu_instances(
         &self,
         node_id: u64,
@@ -4989,7 +5888,7 @@ impl ApplierSceneGraph {
             };
             border_c.a = (border_c.a * eff_alpha).clamp(0.0, 1.0);
 
-            let is_global_atmo_shader = (17..=22).contains(&node.shader.shader_id);
+            let is_global_atmo_shader = (17..=27).contains(&node.shader.shader_id);
             let border_fx = if is_global_atmo_shader {
                 BorderShaderEffect::None
             } else {
@@ -5003,9 +5902,46 @@ impl ApplierSceneGraph {
                     _ => BorderShaderEffect::None,
                 }
             };
-            if is_global_atmo_shader && node.visual.bg_rgba == 0 {
-                let req_i = if node.shader.p0 > 0.01 { node.shader.p0 } else { 0.68 };
-                fill_c = Color::rgba(1.0, 1.0, 1.0, (req_i.clamp(0.05, 1.0) * eff_alpha).clamp(0.0, 1.0));
+            if is_global_atmo_shader {
+                if node.shader.shader_id == ShaderMaterialId::GlobalSnowflakes as u8
+                    || node.shader.shader_id == ShaderMaterialId::GlobalSwallows as u8
+                    || node.shader.shader_id == ShaderMaterialId::GlobalHearts as u8
+                    || node.shader.shader_id == ShaderMaterialId::GlobalFrost as u8
+                {
+                    fill_c = Color::rgba(1.0, 1.0, 1.0, eff_alpha.clamp(0.0, 1.0));
+                } else if node.shader.shader_id == ShaderMaterialId::GlobalFireflies as u8 {
+                    let req_i = if node.shader.p0 > 0.01 {
+                        node.shader.p0.clamp(0.15, 1.0)
+                    } else {
+                        0.90
+                    };
+                    if node.visual.bg_rgba != 0 {
+                        let c = Color::from_argb(node.visual.bg_rgba);
+                        fill_c = Color::rgba(c.r, c.g, c.b, (req_i * eff_alpha).clamp(0.0, 1.0));
+                    } else {
+                        fill_c = Color::rgba(0.78, 1.00, 0.24, (req_i * eff_alpha).clamp(0.0, 1.0));
+                    }
+                } else if node.shader.shader_id == ShaderMaterialId::GlobalRisingSmoke as u8 {
+                    let req_i = if node.shader.p0 > 0.01 {
+                        node.shader.p0.clamp(0.08, 1.0)
+                    } else {
+                        0.68
+                    };
+                    if node.visual.bg_rgba != 0 {
+                        let c = Color::from_argb(node.visual.bg_rgba);
+                        fill_c = Color::rgba(c.r, c.g, c.b, (req_i * eff_alpha).clamp(0.0, 1.0));
+                    } else {
+                        fill_c = Color::rgba(0.925, 0.949, 0.980, (req_i * eff_alpha).clamp(0.0, 1.0));
+                    }
+                } else if node.visual.bg_rgba == 0 {
+                    let req_i = if node.shader.p0 > 0.01 { node.shader.p0 } else { 0.68 };
+                    fill_c = Color::rgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        (req_i.clamp(0.05, 1.0) * eff_alpha).clamp(0.0, 1.0),
+                    );
+                }
             }
             let radius = if is_global_atmo_shader {
                 0.0
@@ -5179,80 +6115,340 @@ impl ApplierSceneGraph {
                         if node.shader.p1 > 0.5 { 1.0 } else { 0.0 },
                     ]
                 } else if (17..=20).contains(&node.shader.shader_id)
-                    || node.shader.shader_id == ShaderMaterialId::GlobalMonarchButterflies as u8
+                    || (22..=27).contains(&node.shader.shader_id)
                 {
                     let size_scale = if node.shader.p3 > 0.05 {
                         node.shader.p3.clamp(0.35, 2.20)
                     } else {
                         1.0
                     };
+                    let tag = if (mat == ShaderMaterialId::GlobalFireflies
+                        || mat == ShaderMaterialId::GlobalRisingSmoke)
+                        && node.visual.bg_rgba != 0
+                        && Color::from_argb(node.visual.bg_rgba).a < 0.75
+                    {
+                        3.0
+                    } else {
+                        2.0
+                    };
                     [
                         node.shader.p1.clamp(0.0, 1.0),
                         node.shader.p2.clamp(0.0, 1.0),
                         size_scale,
-                        2.0,
+                        tag,
                     ]
                 } else {
                     fill_c.to_array()
                 };
-                // GlobalMonarchButterflies: simulate the flock once per frame on the CPU and upload one
-                // zero-area pose record per butterfly right before the overlay instance.
+                // CPU-simulated global overlays (Monarchs, Fireflies, Snowflakes icon caps, Swallows):
+                // upload zero-area pose/cap records immediately before the overlay instance.
                 let mut atmo_shadow_c = [0.0_f32; 4];
-                if mat == ShaderMaterialId::GlobalMonarchButterflies {
+                let mut atmo_border_c = [0.0_f32; 4];
+                let mut skip_paused_atmo = false;
+                if matches!(
+                    mat,
+                    ShaderMaterialId::GlobalRaindrops
+                        | ShaderMaterialId::GlobalFog
+                        | ShaderMaterialId::GlobalRisingSmoke
+                        | ShaderMaterialId::GlobalCandlelight
+                ) {
+                    let clock_rate = Self::extract_atmo_clock_rate_from_node(node);
+                    if mat == ShaderMaterialId::GlobalRisingSmoke {
+                        if let Some((_, sec_rgb, blackness, _)) =
+                            Self::extract_smoke_style_from_node(node)
+                        {
+                            atmo_border_c = [sec_rgb[0], sec_rgb[1], sec_rgb[2], 1.0 + blackness];
+                        }
+                    }
+                    if let Some((seed, p_flag)) = unpack_monarch_flock_meta(node.visual.border_rgba)
+                    {
+                        if p_flag {
+                            skip_paused_atmo = true;
+                        } else {
+                            let sim_time =
+                                self.monarch_flock_clocks.get(&seed).copied().unwrap_or(0.0);
+                            atmo_shadow_c = [
+                                sim_time,
+                                iguanodon_shaders::ATMO_PAGE_MAGIC,
+                                seed as f32,
+                                clock_rate,
+                            ];
+                        }
+                    } else {
+                        atmo_shadow_c = [0.0, 0.0, 0.0, clock_rate];
+                    }
+                } else if mat == ShaderMaterialId::GlobalMonarchButterflies {
                     let mon_params = iguanodon_shaders::monarch::MonarchParams {
                         intensity: fill_c.a,
                         density: inst_end_c[0],
                         variation: inst_end_c[1],
                         size_scale: inst_end_c[2],
                     };
-                    let (flock_seed, sim_time) =
-                        if let Some((seed, _)) = unpack_monarch_flock_meta(node.visual.border_rgba) {
+                    let (flock_seed, paused, sim_time) =
+                        if let Some((seed, p_flag)) = unpack_monarch_flock_meta(node.visual.border_rgba) {
                             (
                                 seed,
+                                p_flag,
                                 self.monarch_flock_clocks.get(&seed).copied().unwrap_or(0.0),
                             )
                         } else {
-                            (0, self.shader_time_sec)
+                            (0, false, self.shader_time_sec)
                         };
-                    let sibling_icons = self.collect_sibling_perch_icons(node_id);
-                    let perches = if node.parent_id.is_some() && !sibling_icons.is_empty() {
-                        iguanodon_shaders::monarch::select_perches_seeded(
-                            &sibling_icons,
-                            box_rect,
-                            mon_params.density,
-                            sim_time,
-                            flock_seed,
-                        )
-                    } else if unpack_monarch_flock_meta(node.visual.border_rgba).is_some() {
-                        // Scoped per-screen flock on a page with no app icons: bask on glass only
-                        // (never borrow icons from another home screen!).
-                        [None; iguanodon_shaders::monarch::MAX_SLOTS]
+                    if paused {
+                        skip_paused_atmo = true;
                     } else {
-                        iguanodon_shaders::monarch::select_perches_seeded(
-                            out,
+                        let sibling_icons = self.collect_sibling_perch_icons(node_id);
+                        let perches = if node.parent_id.is_some() && !sibling_icons.is_empty() {
+                            iguanodon_shaders::monarch::select_perches_seeded(
+                                &sibling_icons,
+                                box_rect,
+                                mon_params.density,
+                                sim_time,
+                                flock_seed,
+                            )
+                        } else if unpack_monarch_flock_meta(node.visual.border_rgba).is_some() {
+                            [None; iguanodon_shaders::monarch::MAX_SLOTS]
+                        } else {
+                            iguanodon_shaders::monarch::select_perches_seeded(
+                                out,
+                                box_rect,
+                                mon_params.density,
+                                sim_time,
+                                flock_seed,
+                            )
+                        };
+                        let records = iguanodon_shaders::monarch::pose_instances_seeded(
                             box_rect,
-                            mon_params.density,
                             sim_time,
+                            mon_params,
+                            &perches,
                             flock_seed,
-                        )
+                        );
+                        atmo_shadow_c = [
+                            records.len() as f32,
+                            iguanodon_shaders::monarch::POSE_MAGIC,
+                            sim_time,
+                            flock_seed as f32,
+                        ];
+                        out.extend(records);
+                    }
+                } else if mat == ShaderMaterialId::GlobalFireflies {
+                    let rainbow = inst_end_c[3] > 2.5;
+                    let ff_size_scale = if node.visual.corner_radius > 0.05 {
+                        node.visual.corner_radius.clamp(0.45, 2.00)
+                    } else {
+                        1.0
                     };
-                    let records = iguanodon_shaders::monarch::pose_instances_seeded(
-                        box_rect,
-                        sim_time,
-                        mon_params,
-                        &perches,
-                        flock_seed,
-                    );
-                    atmo_shadow_c = [
-                        records.len() as f32,
-                        iguanodon_shaders::monarch::POSE_MAGIC,
-                        sim_time,
-                        flock_seed as f32,
-                    ];
-                    out.extend(records);
+                    let sec_rgb = if node.visual.border_rgba != 0
+                        && unpack_monarch_flock_meta(node.visual.border_rgba).is_none()
+                    {
+                        let sc = Color::from_argb(node.visual.border_rgba);
+                        [sc.r, sc.g, sc.b]
+                    } else if node.visual.border_w >= 1.0 {
+                        let rgb24 = (node.visual.border_w - 1.0).round().max(0.0) as u32;
+                        [
+                            ((rgb24 >> 16) & 0xFF) as f32 / 255.0,
+                            ((rgb24 >> 8) & 0xFF) as f32 / 255.0,
+                            (rgb24 & 0xFF) as f32 / 255.0,
+                        ]
+                    } else {
+                        [
+                            (fill_c.r * 0.55).clamp(0.0, 1.0),
+                            (fill_c.g * 0.90).clamp(0.0, 1.0),
+                            (fill_c.b * 0.65).clamp(0.0, 1.0),
+                        ]
+                    };
+                    let (flock_seed, paused, sim_time) =
+                        if let Some((seed, p_flag)) = unpack_monarch_flock_meta(node.visual.border_rgba) {
+                            (
+                                seed,
+                                p_flag,
+                                self.monarch_flock_clocks
+                                    .get(&seed)
+                                    .copied()
+                                    .unwrap_or(0.0),
+                            )
+                        } else {
+                            (0, false, self.shader_time_sec)
+                        };
+                    if paused {
+                        skip_paused_atmo = true;
+                    } else {
+                        let ff_params = iguanodon_shaders::fireflies::FireflyParams {
+                            intensity: fill_c.a.clamp(0.0, 1.0),
+                            density: inst_end_c[0].clamp(0.05, 1.0),
+                            glow_duration: inst_end_c[1].clamp(0.0, 1.0),
+                            speed_scale: inst_end_c[2].clamp(0.40, 2.00),
+                            size_scale: ff_size_scale,
+                            primary_rgb: [fill_c.r, fill_c.g, fill_c.b],
+                            secondary_rgb: sec_rgb,
+                            rainbow_cycle: rainbow,
+                        };
+                        iguanodon_shaders::fireflies::emit_firefly_quads_seeded(
+                            box_rect,
+                            node_clip.to_array(),
+                            sim_time,
+                            ff_params,
+                            flock_seed,
+                            eff_rot_y,
+                            eff_rot_z,
+                            out,
+                        );
+                    }
+                } else if mat == ShaderMaterialId::GlobalSnowflakes {
+                    let (flock_seed, paused, render_mode) =
+                        unpack_snow_overlay_meta(node.visual.border_rgba)
+                            .unwrap_or((0, false, iguanodon_shaders::snowflakes::RENDER_MODE_FULL));
+                    if !paused {
+                        let wind = inst_end_c[1].clamp(0.0, 1.0);
+                        let size_scale = inst_end_c[2].clamp(0.50, 1.70);
+                        if render_mode != iguanodon_shaders::snowflakes::RENDER_MODE_FALLING_ONLY {
+                            let shelves = self.collect_sibling_snow_shelves(
+                                node_id,
+                                flock_seed,
+                                theme.shapes.radius_sm,
+                                theme.shapes.shape_exponent_p,
+                            );
+                            self.snow_sim.emit_icon_cap_quads(
+                                &shelves,
+                                node_clip.to_array(),
+                                eff_alpha,
+                                eff_rot_y,
+                                eff_rot_z,
+                                out,
+                            );
+                        }
+                        if render_mode != iguanodon_shaders::snowflakes::RENDER_MODE_CAPS_ONLY {
+                            self.snow_sim.emit_falling_flake_quads_for_seed(
+                                flock_seed,
+                                box_rect,
+                                node_clip.to_array(),
+                                size_scale,
+                                wind,
+                                eff_alpha,
+                                eff_rot_y,
+                                eff_rot_z,
+                                out,
+                            );
+                        }
+                    }
+                } else if mat == ShaderMaterialId::GlobalSwallows {
+                    let spd = if node.shader.p0 > 0.01 {
+                        node.shader.p0.clamp(0.15, 1.0)
+                    } else {
+                        0.45
+                    };
+                    let sw_params = iguanodon_shaders::swallows::SwallowParams {
+                        speed: spd,
+                        flock_density: inst_end_c[0].clamp(0.10, 1.0),
+                        frequency: inst_end_c[1].clamp(0.0, 1.0),
+                        bird_count_scale: inst_end_c[2].clamp(0.50, 1.70),
+                    };
+                    if let Some((page_idx, _)) = unpack_swallow_page_meta(node.visual.border_rgba) {
+                        if let Some(ep) = iguanodon_shaders::swallows::current_swallow_episode(
+                            self.shader_time_sec,
+                            &sw_params,
+                        ) {
+                            let anchor_page = match self.swallow_episode_anchor {
+                                Some((anchored_ep, anchored_page)) if anchored_ep == ep => {
+                                    anchored_page
+                                }
+                                _ => self
+                                    .find_mounted_swallows_context()
+                                    .map(|(_, p)| p)
+                                    .unwrap_or(page_idx),
+                            };
+                            iguanodon_shaders::swallows::emit_swallow_quads_for_page(
+                                box_rect,
+                                node_clip.to_array(),
+                                self.shader_time_sec,
+                                sw_params,
+                                0,
+                                page_idx - anchor_page,
+                                fill_c.a.clamp(0.0, 1.0),
+                                eff_rot_y,
+                                eff_rot_z,
+                                out,
+                            );
+                        }
+                    } else {
+                        iguanodon_shaders::swallows::emit_swallow_quads_seeded(
+                            box_rect,
+                            node_clip.to_array(),
+                            self.shader_time_sec,
+                            sw_params,
+                            0,
+                            fill_c.a.clamp(0.0, 1.0),
+                            eff_rot_y,
+                            eff_rot_z,
+                            out,
+                        );
+                    }
+                } else if mat == ShaderMaterialId::GlobalHearts {
+                    let (flock_seed, paused, depth_layer) =
+                        unpack_heart_overlay_meta(node.visual.border_rgba).unwrap_or((
+                            0,
+                            false,
+                            iguanodon_shaders::hearts::HEART_LAYER_ALL,
+                        ));
+                    if paused || depth_layer == iguanodon_shaders::hearts::HEART_LAYER_SHELVES_ONLY
+                    {
+                        skip_paused_atmo = true;
+                    } else {
+                        let (pri_rgb, sec_rgb, rainbow) =
+                            Self::extract_heart_colors_from_node(node);
+                        let icon_bump_chance = if node.visual.corner_radius >= 0.99 {
+                            (node.visual.corner_radius - 1.0).clamp(0.0, 1.0)
+                        } else {
+                            iguanodon_shaders::hearts::DEFAULT_ICON_BUMP_CHANCE
+                        };
+                        let heart_params = iguanodon_shaders::hearts::HeartParams {
+                            speed: if node.shader.p0 > 0.01 {
+                                node.shader.p0.clamp(0.15, 1.0)
+                            } else {
+                                0.50
+                            },
+                            density: inst_end_c[0].clamp(0.10, 1.0),
+                            wind: inst_end_c[1].clamp(0.0, 1.0),
+                            size_scale: inst_end_c[2].clamp(0.50, 1.70),
+                            icon_bump_chance,
+                            primary_rgb: pri_rgb,
+                            secondary_rgb: sec_rgb,
+                            rainbow_cycle: rainbow,
+                        };
+                        self.heart_sim.emit_heart_quads_for_seed_layer(
+                            flock_seed,
+                            box_rect,
+                            node_clip.to_array(),
+                            &heart_params,
+                            eff_alpha,
+                            eff_rot_y,
+                            eff_rot_z,
+                            depth_layer,
+                            out,
+                        );
+                    }
+                } else if mat == ShaderMaterialId::GlobalFrost {
+                    let (flock_seed, paused) =
+                        unpack_monarch_flock_meta(node.visual.border_rgba).unwrap_or((0, false));
+                    if paused {
+                        skip_paused_atmo = true;
+                    } else {
+                        let frost_params = Self::extract_frost_params_from_node(node);
+                        self.frost_sim.emit_frost_quads_for_seed(
+                            flock_seed,
+                            box_rect,
+                            node_clip.to_array(),
+                            &frost_params,
+                            eff_alpha,
+                            eff_rot_y,
+                            eff_rot_z,
+                            out,
+                        );
+                    }
                 }
                 let inst_border_c = if is_global_atmo_shader {
-                    [0.0; 4]
+                    atmo_border_c
                 } else if mat == ShaderMaterialId::ElectricJellyfish && node.shader.p2 > 0.25 {
                     [
                         border_c.r,
@@ -5291,25 +6487,35 @@ impl ApplierSceneGraph {
                     Some((d, None)) => [radius, radius, radius, -d],
                     None => [radius; 4],
                 };
-                out.push(SdfPrimitiveInstance {
-                    rect: box_rect,
-                    corner_radii: non_atlas_radii,
-                    clip_rect: node_clip.to_array(),
-                    fill_color_start: fill_c.to_array(),
-                    fill_color_end: inst_end_c,
-                    border_color: inst_border_c,
-                    shadow_color: if is_global_atmo_shader {
-                        atmo_shadow_c
-                    } else {
-                        [0.0, 0.0, 0.0, 0.28 * eff_alpha]
-                    },
-                    params: [
-                        bw,
-                        shadow_blur,
-                        shape_p,
-                        pack_material_border_and_rot(mat, border_fx, eff_rot_y, eff_rot_z),
-                    ],
-                });
+                let emits_own_quads = matches!(
+                    mat,
+                    ShaderMaterialId::GlobalFireflies
+                        | ShaderMaterialId::GlobalSnowflakes
+                        | ShaderMaterialId::GlobalSwallows
+                        | ShaderMaterialId::GlobalHearts
+                        | ShaderMaterialId::GlobalFrost
+                );
+                if !emits_own_quads && !skip_paused_atmo {
+                    out.push(SdfPrimitiveInstance {
+                        rect: box_rect,
+                        corner_radii: non_atlas_radii,
+                        clip_rect: node_clip.to_array(),
+                        fill_color_start: fill_c.to_array(),
+                        fill_color_end: inst_end_c,
+                        border_color: inst_border_c,
+                        shadow_color: if is_global_atmo_shader {
+                            atmo_shadow_c
+                        } else {
+                            [0.0, 0.0, 0.0, 0.28 * eff_alpha]
+                        },
+                        params: [
+                            bw,
+                            shadow_blur,
+                            shape_p,
+                            pack_material_border_and_rot(mat, border_fx, eff_rot_y, eff_rot_z),
+                        ],
+                    });
+                }
             }
             if let Some(&smoke_age) = self.smoking_nodes.get(&node_id) {
                 let u = (smoke_age / 0.75).clamp(0.0, 1.0);
@@ -5646,6 +6852,10 @@ pub struct IguanodonTestHarness {
     pub active_slider_drag: bool,
     pub applier_scene: ApplierSceneGraph,
     pub pending_reverse_events: Vec<ReverseUiEvent>,
+    pub gpu_instance_tex_floats: Vec<f32>,
+    pub gpu_instance_tex_rows: u32,
+    pub gpu_noise_rgba_cache: Vec<u8>,
+    pub gpu_icon_atlas_generation: u32,
 }
 
 impl Default for IguanodonTestHarness {
@@ -5666,7 +6876,59 @@ impl IguanodonTestHarness {
             active_slider_drag: false,
             applier_scene,
             pending_reverse_events: Vec::with_capacity(32),
+            gpu_instance_tex_floats: Vec::new(),
+            gpu_instance_tex_rows: 0,
+            gpu_noise_rgba_cache: Vec::new(),
+            gpu_icon_atlas_generation: 0,
         }
+    }
+
+    pub fn prepare_gpu_frame(&mut self, dt: f32, logical_width: u32, logical_height: u32) -> u32 {
+        let lw = logical_width.max(64) as f32;
+        let lh = logical_height.max(40) as f32;
+        self.resize(lw, lh);
+        self.app.rebuild_layout();
+        self.applier_scene.recompute_layout(lw, lh);
+        self.app.step_animations(dt);
+        self.applier_scene.shader_time_sec = self.app.time_sec;
+        self.applier_scene.step_animations(dt);
+
+        let instances = if self.applier_scene.is_custom_app_scene() {
+            self.applier_scene
+                .build_gpu_instances_with_power(
+                    self.app.viewport,
+                    &self.app.current_theme,
+                    self.app.power_mode,
+                )
+                .0
+        } else {
+            self.app.build_complete_gpu_instances().0
+        };
+
+        if self.applier_scene.image_atlas.dirty {
+            self.gpu_icon_atlas_generation = self.gpu_icon_atlas_generation.wrapping_add(1).max(1);
+            self.applier_scene.image_atlas.dirty = false;
+        }
+
+        let count = instances.len().min(16_384);
+        let rows = count.div_ceil(16).max(1);
+        let total_floats = rows * 16 * 32;
+        self.gpu_instance_tex_floats.clear();
+        self.gpu_instance_tex_floats.resize(total_floats, 0.0);
+        for (i, inst) in instances.iter().take(count).enumerate() {
+            let b = i * 32;
+            let dst = &mut self.gpu_instance_tex_floats[b..b + 32];
+            dst[0..4].copy_from_slice(&inst.rect);
+            dst[4..8].copy_from_slice(&inst.corner_radii);
+            dst[8..12].copy_from_slice(&inst.clip_rect);
+            dst[12..16].copy_from_slice(&inst.fill_color_start);
+            dst[16..20].copy_from_slice(&inst.fill_color_end);
+            dst[20..24].copy_from_slice(&inst.border_color);
+            dst[24..28].copy_from_slice(&inst.shadow_color);
+            dst[28..32].copy_from_slice(&inst.params);
+        }
+        self.gpu_instance_tex_rows = rows as u32;
+        count as u32
     }
 
     pub fn push_reverse_event(&mut self, ev: ReverseUiEvent) {
@@ -6563,8 +7825,6 @@ impl IguanodonTestHarness {
     pub fn render_and_present(&mut self, dt: f32, width: u32, height: u32) -> FrameSample {
         let frame_start = FrameTimer::now();
         self.resize(width as f32, height as f32);
-        self.app.step_animations(dt);
-        self.applier_scene.step_animations(dt);
 
         let layout_start = FrameTimer::now();
         self.app.rebuild_layout();
@@ -6572,8 +7832,11 @@ impl IguanodonTestHarness {
             .recompute_layout(width as f32, height as f32);
         let layout_us = layout_start.elapsed_secs_f32() * 1_000_000.0;
 
-        let pack_start = FrameTimer::now();
+        self.app.step_animations(dt);
         self.applier_scene.shader_time_sec = self.app.time_sec;
+        self.applier_scene.step_animations(dt);
+
+        let pack_start = FrameTimer::now();
         let (gpu_instances, materialized_nodes) = if self.applier_scene.is_custom_app_scene() {
             self.applier_scene.build_gpu_instances_with_power(
                 self.app.viewport,
@@ -6643,15 +7906,16 @@ impl IguanodonTestHarness {
         self.resize(width as f32, height as f32);
         if self.applier_scene.is_custom_app_scene() {
             let frame_start = FrameTimer::now();
-            self.app.step_animations(dt);
-        self.applier_scene.step_animations(dt);
             let layout_start = FrameTimer::now();
             self.applier_scene
                 .recompute_layout(width as f32, height as f32);
             let layout_us = layout_start.elapsed_secs_f32() * 1_000_000.0;
 
-            let pack_start = FrameTimer::now();
+            self.app.step_animations(dt);
             self.applier_scene.shader_time_sec = self.app.time_sec;
+            self.applier_scene.step_animations(dt);
+
+            let pack_start = FrameTimer::now();
             let (gpu_instances, materialized_nodes) = self
                 .applier_scene
                 .build_gpu_instances_with_power(
@@ -7362,5 +8626,85 @@ mod tests {
         // 5. Scrolling within a list automatically triggers a bounce overshoot
         harness.scroll_node(LAZY_COLUMN, 60.0);
         assert!(harness.app.lazy_overscroll_spring.value.abs() > 2.0);
+    }
+
+    #[test]
+    fn test_per_page_swallow_anchoring_and_boundary_crossing() {
+        let mut scene = ApplierSceneGraph::new();
+        scene.transparent_backdrop = true;
+        let vp = Rect::new(0.0, 0.0, 540.0, 1160.0);
+        let theme = ThemeDescriptor::iguanodon_default();
+
+        // Start on Page 0 (`page_index = 0, is_current = true`) during active episode 0 (`t = 3.0s`)
+        scene.insert_child(1, 0, 200, 1);
+        {
+            let p0 = scene.ensure_node(200, 1);
+            p0.layout.width = 540.0;
+            p0.layout.height = 1160.0;
+            p0.visual.border_rgba = pack_swallow_page_meta(0, true);
+            p0.shader.shader_id = ShaderMaterialId::GlobalSwallows as u8;
+            p0.shader.p0 = 0.50;
+            p0.shader.p1 = 0.45;
+            p0.shader.p2 = 0.55;
+            p0.shader.p3 = 1.15;
+        }
+        scene.recompute_layout(540.0, 1160.0);
+        scene.shader_time_sec = 3.0;
+        scene.step_animations(0.016);
+        assert_eq!(scene.swallow_episode_anchor, Some((0, 0)));
+
+        let (p0_instances, _) = scene.build_gpu_instances(vp, &theme);
+        assert!(
+            !p0_instances.is_empty(),
+            "Page 0 should emit pinned swallow quads during episode 0"
+        );
+
+        // Now user switches to Page 2 (`page_index = 2, is_current = true`) while episode 0 is still active (`t = 3.2s`):
+        // `swallow_episode_anchor` must remain locked on `(0, 0)`, leaving Page 2 empty sky!
+        scene.remove_children(1, 0, 1);
+        scene.insert_child(1, 0, 202, 1);
+        {
+            let p2 = scene.ensure_node(202, 1);
+            p2.layout.width = 540.0;
+            p2.layout.height = 1160.0;
+            p2.visual.border_rgba = pack_swallow_page_meta(2, true);
+            p2.shader.shader_id = ShaderMaterialId::GlobalSwallows as u8;
+            p2.shader.p0 = 0.50;
+            p2.shader.p1 = 0.45;
+            p2.shader.p2 = 0.55;
+            p2.shader.p3 = 1.15;
+        }
+        scene.recompute_layout(540.0, 1160.0);
+        scene.shader_time_sec = 3.2;
+        scene.step_animations(0.016);
+        assert_eq!(
+            scene.swallow_episode_anchor,
+            Some((0, 0)),
+            "Active swallow episode must stay anchored to Page 0 after user switches to Page 2"
+        );
+        let (p2_instances, _) = scene.build_gpu_instances(vp, &theme);
+        assert!(
+            p2_instances.is_empty(),
+            "New Page 2 should be empty sky while episode 0 is wheeling on Page 0"
+        );
+
+        // Once the next flock episode (episode 1) starts while user is on Page 2, it anchors to Page 2!
+        let sw_p = iguanodon_shaders::swallows::SwallowParams {
+            speed: 0.50,
+            flock_density: 0.45,
+            frequency: 0.55,
+            bird_count_scale: 1.15,
+        };
+        let cycle = iguanodon_shaders::swallows::flock_pass_duration_seconds(sw_p.speed)
+            + iguanodon_shaders::swallows::flock_gap_seconds(sw_p.frequency);
+        scene.shader_time_sec = cycle + 2.0;
+        scene.step_animations(0.016);
+        assert_eq!(
+            scene.swallow_episode_anchor,
+            Some((1, 2)),
+            "Next swallow episode must anchor onto whichever page the user is viewing (Page 2)"
+        );
+        let (p2_ep1_instances, _) = scene.build_gpu_instances(vp, &theme);
+        assert!(!p2_ep1_instances.is_empty());
     }
 }

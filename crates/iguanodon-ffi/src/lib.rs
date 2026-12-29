@@ -1319,6 +1319,270 @@ pub unsafe extern "C" fn iguanodon_framebuffer_ptr(
     (*engine_ptr).framebuffer_rgba.as_ptr()
 }
 
+fn cached_webgl2_shaders() -> &'static (String, String) {
+    static SHADERS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    SHADERS.get_or_init(|| {
+        (
+            iguanodon_widgets::webgl2_uber_vertex_glsl(),
+            iguanodon_widgets::webgl2_uber_fragment_glsl(),
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_webgl2_vert_shader_ptr() -> *const u8 {
+    cached_webgl2_shaders().0.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_webgl2_vert_shader_len() -> u32 {
+    cached_webgl2_shaders().0.len() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_webgl2_frag_shader_ptr() -> *const u8 {
+    cached_webgl2_shaders().1.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_webgl2_frag_shader_len() -> u32 {
+    cached_webgl2_shaders().1.len() as u32
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_prepare_gpu_frame(
+    engine_ptr: *mut IguanodonTestHarness,
+    dt_sec: f32,
+    logical_width: u32,
+    logical_height: u32,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr).prepare_gpu_frame(dt_sec, logical_width, logical_height)
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_gpu_instances_ptr(
+    engine_ptr: *const IguanodonTestHarness,
+) -> *const f32 {
+    if engine_ptr.is_null() {
+        return std::ptr::null();
+    }
+    (*engine_ptr).gpu_instance_tex_floats.as_ptr()
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_gpu_instance_tex_rows(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr).gpu_instance_tex_rows
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_gpu_time_sec(
+    engine_ptr: *const IguanodonTestHarness,
+) -> f32 {
+    if engine_ptr.is_null() {
+        return 0.0;
+    }
+    (*engine_ptr).app.time_sec
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_gpu_pointer_x(
+    engine_ptr: *const IguanodonTestHarness,
+) -> f32 {
+    if engine_ptr.is_null() {
+        return 0.0;
+    }
+    (*engine_ptr).app.pointer_pos.x
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_gpu_pointer_y(
+    engine_ptr: *const IguanodonTestHarness,
+) -> f32 {
+    if engine_ptr.is_null() {
+        return 0.0;
+    }
+    (*engine_ptr).app.pointer_pos.y
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_gpu_clear_argb(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0xFF0D0407;
+    }
+    let c = (*engine_ptr).app.current_theme.colors.background;
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_glyph_atlas_ptr() -> *const u8 {
+    iguanodon_widgets::CachedFontSet::global().atlas_rgba8.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_glyph_atlas_width() -> u32 {
+    iguanodon_widgets::CachedFontSet::global().atlas_width
+}
+
+#[no_mangle]
+pub extern "C" fn iguanodon_glyph_atlas_height() -> u32 {
+    iguanodon_widgets::CachedFontSet::global().atlas_height
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_noise_lut_ptr(
+    engine_ptr: *mut IguanodonTestHarness,
+) -> *const u8 {
+    if engine_ptr.is_null() {
+        return std::ptr::null();
+    }
+    let harness = &mut *engine_ptr;
+    if harness.gpu_noise_rgba_cache.is_empty() {
+        harness.gpu_noise_rgba_cache =
+            iguanodon_widgets::FireSimulationLut::global().pack_gpu_noise_rgba8();
+    }
+    harness.gpu_noise_rgba_cache.as_ptr()
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_active_texture_generation(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr).vk.texture_generation
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_active_texture_width(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr)
+        .vk
+        .textures
+        .first()
+        .map(|t| t.width)
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_active_texture_height(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr)
+        .vk
+        .textures
+        .first()
+        .map(|t| t.height)
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_active_texture_ptr(
+    engine_ptr: *const IguanodonTestHarness,
+) -> *const u8 {
+    if engine_ptr.is_null() {
+        return std::ptr::null();
+    }
+    (*engine_ptr)
+        .vk
+        .textures
+        .first()
+        .map(|t| t.pixels_rgba8.as_ptr())
+        .unwrap_or(std::ptr::null())
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_icon_atlas_generation(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr).gpu_icon_atlas_generation
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_icon_atlas_width(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr).applier_scene.image_atlas.width
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_icon_atlas_height(
+    engine_ptr: *const IguanodonTestHarness,
+) -> u32 {
+    if engine_ptr.is_null() {
+        return 0;
+    }
+    (*engine_ptr).applier_scene.image_atlas.height
+}
+
+/// # Safety
+/// `engine_ptr` must be a valid pointer returned by [`iguanodon_engine_create`].
+#[no_mangle]
+pub unsafe extern "C" fn iguanodon_icon_atlas_ptr(
+    engine_ptr: *const IguanodonTestHarness,
+) -> *const u8 {
+    if engine_ptr.is_null() {
+        return std::ptr::null();
+    }
+    (*engine_ptr).applier_scene.image_atlas.pixels_rgba8.as_ptr()
+}
+
 /// Frees a byte buffer previously allocated with [`iguanodon_wasm_alloc`].
 ///
 /// # Safety

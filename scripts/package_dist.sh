@@ -76,13 +76,17 @@ if [[ -n "${NDK_DIR}" && -d "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bi
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN_BIN}/aarch64-linux-android26-clang" \
     CC_aarch64_linux_android="${TOOLCHAIN_BIN}/aarch64-linux-android26-clang" \
     AR_aarch64_linux_android="${TOOLCHAIN_BIN}/llvm-ar" \
-    RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+    CARGO_PROFILE_RELEASE_DEBUG=1 \
+    CARGO_PROFILE_RELEASE_STRIP=none \
+    RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--build-id=sha1" \
     cargo build --release --target aarch64-linux-android -p iguanodon-ffi
 
     CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="${TOOLCHAIN_BIN}/x86_64-linux-android26-clang" \
     CC_x86_64_linux_android="${TOOLCHAIN_BIN}/x86_64-linux-android26-clang" \
     AR_x86_64_linux_android="${TOOLCHAIN_BIN}/llvm-ar" \
-    RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+    CARGO_PROFILE_RELEASE_DEBUG=1 \
+    CARGO_PROFILE_RELEASE_STRIP=none \
+    RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--build-id=sha1" \
     cargo build --release --target x86_64-linux-android -p iguanodon-ffi || true
 fi
 

@@ -682,7 +682,14 @@ struct Pose {
     z: f32,
     alpha: f32,
     light: f32,
-    chrys: bool,
+    /// `0.0` = no cocoon; `0.0..=1.0` = cocoon growth/presence hanging from `anchor`.
+    chrys: f32,
+    /// `0.0..=1.0` = closed jade chrysalis maturing; `1.0..=2.0` = splitting open into translucent husk.
+    chrys_stage: f32,
+    /// `0.0..=1.0` = side-view wing expansion (`1.0` = full-sized butterfly).
+    wing_unfurl: f32,
+    /// `0.0..=1.0` = butterfly & legs visibility relative to the cocoon (`0.0` = cocoon only).
+    bfly_alpha: f32,
     legs: bool,
     anchor: V2,
     shadow: f32,
@@ -708,7 +715,10 @@ impl Pose {
             z: 0.5,
             alpha: 1.0,
             light: 1.0,
-            chrys: false,
+            chrys: 0.0,
+            chrys_stage: 0.0,
+            wing_unfurl: 1.0,
+            bfly_alpha: 1.0,
             legs: false,
             anchor: V2(0.0, 0.0),
             shadow: 0.0,
@@ -992,11 +1002,24 @@ fn eval_wing_side_25d(
     (c_side, z_out, wx_out)
 }
 
-fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32) -> f32 {
+fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32, anchor_q: V2) -> f32 {
+    let mut cov = 0.0_f32;
+    if p.chrys > 0.005 {
+        let g = p.chrys.clamp(0.0, 1.0);
+        let dc = sd_ellipse(
+            q.sub(anchor_q).sub(V2(0.0, -0.40 * g)),
+            V2(0.17, 0.30).mul(g.max(0.08)),
+        );
+        cov = (1.0 - smoothstep(-blur, blur, dc)) * smoothstep(0.0, 0.25, g);
+    }
+    if p.bfly_alpha <= 0.003 {
+        return cov;
+    }
     let (mut d, qb) = if p.side {
-        let qf = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.06));
-        let qh = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.30));
-        (fore_sd(qf, v).min(hind_sd(qh, v)), q)
+        let wf = mix(0.42, 1.0, p.wing_unfurl.clamp(0.0, 1.0));
+        let qf = PIVOT.add(rot(q.sub(PIVOT).mul(1.0 / wf), p.sweep - 0.06));
+        let qh = PIVOT.add(rot(q.sub(PIVOT).mul(1.0 / wf), p.sweep - 0.30));
+        (fore_sd(qf, v).min(hind_sd(qh, v)) * wf, q)
     } else {
         let hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
         let hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
@@ -1040,7 +1063,7 @@ fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32) -> f32 {
     };
     let db = sd_ellipse(qb.sub(V2(0.0, -0.20 * v.body)), V2(0.07, 0.48).mul(v.body));
     d = d.min(db);
-    1.0 - smoothstep(-blur, blur, d)
+    cov.max((1.0 - smoothstep(-blur, blur, d)) * p.bfly_alpha)
 }
 
 fn shade_body_and_antennae(qb: V2, p: &Pose, b: f32, aa: f32) -> V4 {
@@ -1099,43 +1122,89 @@ fn shade_body_and_antennae(qb: V2, p: &Pose, b: f32, aa: f32) -> V4 {
 fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
     let mut acc = V4::default();
     let b = v.body;
+    let cq = q.sub(anchor_q);
+    let g_chrys = p.chrys.clamp(0.0, 1.0);
+    let mut shell = 1e3_f32;
+    let mut shell_d = 1e3_f32;
 
-    if p.chrys {
-        let cq = q.sub(anchor_q);
-        let stalk = seg(cq, V2(0.0, 0.0), V2(0.0, -0.10)) - 0.012;
-        let cc = cq.sub(V2(0.0, -0.40));
-        let shell = sd_ellipse(cc, V2(0.17, 0.30));
-        let split = cc.1 + 0.17 + 0.05 * (cc.0 * 40.0).sin();
-        let shell_d = shell.max(-split);
+    if g_chrys > 0.005 {
+        let mature_t = p.chrys_stage.clamp(0.0, 1.0);
+        let open_t = (p.chrys_stage - 1.0).clamp(0.0, 1.0);
+        let grow_fade = smoothstep(0.0, 0.25, g_chrys);
+        let stalk = seg(cq, V2(0.0, 0.0), V2(0.0, -0.10 * g_chrys)) - 0.012;
+        let cc = cq.sub(V2(0.0, -0.40 * g_chrys));
+        let shell_r = V2(0.17, 0.30).mul(g_chrys.max(0.08));
+        shell = sd_ellipse(cc, shell_r);
+        let split_line = mix(-0.34, -0.17, open_t) * g_chrys;
+        let split = cc.1 - split_line
+            + (0.05 * open_t * g_chrys) * (cc.0 * 40.0 / g_chrys.max(0.2)).sin();
+        shell_d = if open_t > 0.001 {
+            shell.max(-split)
+        } else {
+            shell
+        };
         if shell_d < aa {
             let rim = smoothstep(-0.06, 0.0, shell_d);
+            let nx_c = (cc.0 / shell_r.0).clamp(-1.0, 1.0);
+            let cyl_c = (1.0 - nx_c * nx_c).max(0.0).sqrt();
+            let ny_c = (cc.1 / shell_r.1).clamp(-1.0, 1.0);
+            let jade_c = V3(0.17, 0.48, 0.34).mix(
+                V3(0.50, 0.85, 0.63),
+                cyl_c * 0.80 + 0.20 * (-ny_c * 0.5 + 0.5),
+            );
+            let wing_glow = 0.5 + 0.5 * (cc.0 * 34.0 + cc.1 * 16.0).sin();
+            let mature_c = V3(0.15, 0.17, 0.16).mix(
+                V3(0.84, 0.40, 0.09),
+                wing_glow * smoothstep(0.20, -0.25, ny_c) * cyl_c,
+            );
+            let closed_c = jade_c
+                .mix(mature_c, mature_t * 0.84)
+                .add(V3(0.14, 0.18, 0.15).mul(cyl_c.powf(6.0) * (1.0 - 0.5 * mature_t)));
             let crumple =
                 0.5 + 0.5 * (cc.0 * 55.0 + cc.1 * 21.0).sin() * (cc.1 * 37.0 - cc.0 * 13.0).sin();
-            let mut sc = V3(0.80, 0.86, 0.80).mix(V3(0.97, 0.98, 0.95), crumple * 0.6 + rim * 0.4);
+            let husk_c = V3(0.80, 0.86, 0.80).mix(V3(0.97, 0.98, 0.95), crumple * 0.6 + rim * 0.4);
+            let mut sc = closed_c.mix(husk_c, open_t);
             let mut gold = 0.0_f32;
+            let gs = g_chrys.max(0.25);
             for g in [-1.0_f32, 1.0] {
-                gold =
-                    gold.max(1.0 - smoothstep(-aa, aa, cc.sub(V2(0.085 * g, 0.20)).len() - 0.014));
-                gold =
-                    gold.max(1.0 - smoothstep(-aa, aa, cc.sub(V2(0.06 * g, -0.05)).len() - 0.010));
+                gold = gold.max(
+                    1.0 - smoothstep(
+                        -aa,
+                        aa,
+                        cc.sub(V2(0.085 * g * gs, 0.20 * gs)).len() - 0.014 * gs,
+                    ),
+                );
+                gold = gold.max(
+                    1.0 - smoothstep(
+                        -aa,
+                        aa,
+                        cc.sub(V2(0.06 * g * gs, -0.05 * gs)).len() - 0.010 * gs,
+                    ),
+                );
             }
             sc = sc.mix(V3(0.96, 0.78, 0.28), gold);
-            let sa = (0.30 + 0.45 * rim + 0.25 * gold) * (1.0 - smoothstep(-aa, aa, shell_d));
+            let husk_a = 0.30 + 0.45 * rim + 0.25 * gold;
+            let sa = mix(0.93, husk_a, open_t) * grow_fade * (1.0 - smoothstep(-aa, aa, shell_d));
             acc = over(acc, sc, sa);
         }
         if stalk < aa {
-            acc = over(acc, BLACK, 1.0 - smoothstep(-aa, aa, stalk));
+            acc = over(acc, BLACK, grow_fade * (1.0 - smoothstep(-aa, aa, stalk)));
         }
     }
 
+    if p.bfly_alpha <= 0.002 {
+        return acc;
+    }
+
+    let mut bfly_acc = V4::default();
     if p.legs {
         let hips = [
             V2(-0.05, 0.09 * b),
             V2(-0.06, 0.03 * b),
             V2(-0.05, -0.03 * b),
         ];
-        let grip = if p.chrys {
-            anchor_q.add(V2(0.07, -0.60))
+        let grip = if g_chrys > 0.005 {
+            anchor_q.add(V2(0.07, -0.60 * g_chrys))
         } else {
             anchor_q
         };
@@ -1148,25 +1217,50 @@ fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
         }
         let lw = 0.010;
         if dl < lw + aa {
-            acc = over(acc, BLACK, 1.0 - smoothstep(lw - aa, lw + aa, dl));
+            bfly_acc = over(bfly_acc, BLACK, 1.0 - smoothstep(lw - aa, lw + aa, dl));
         }
     }
 
     if p.side {
-        let qf = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.06));
-        let qh = PIVOT.add(rot(q.sub(PIVOT), p.sweep - 0.30));
-        let dh = hind_sd(qh, v);
+        let wf = mix(0.42, 1.0, p.wing_unfurl.clamp(0.0, 1.0));
+        let qf = PIVOT.add(rot(q.sub(PIVOT).mul(1.0 / wf), p.sweep - 0.06));
+        let qh = PIVOT.add(rot(q.sub(PIVOT).mul(1.0 / wf), p.sweep - 0.30));
+        let dh = hind_sd(qh, v) * wf;
         if dh < aa {
-            let c = hind_color(qh, v, true, dh, aa, p.seed).mul(p.light);
-            acc = over(acc, c, 1.0 - smoothstep(-aa, aa, dh));
+            let c = hind_color(qh, v, true, dh / wf, aa / wf, p.seed).mul(p.light);
+            bfly_acc = over(bfly_acc, c, 1.0 - smoothstep(-aa, aa, dh));
         }
-        let df = fore_sd(qf, v);
+        let df = fore_sd(qf, v) * wf;
         if df < aa {
-            let c = fore_color(qf, v, true, df, aa, p.seed).mul(p.light);
-            acc = over(acc, c, 1.0 - smoothstep(-aa, aa, df));
+            let c = fore_color(qf, v, true, df / wf, aa / wf, p.seed).mul(p.light);
+            bfly_acc = over(bfly_acc, c, 1.0 - smoothstep(-aa, aa, df));
         }
         let c_body = shade_body_and_antennae(q, p, b, aa);
-        return premul_over(c_body, acc);
+        let mut bfly_comp = premul_over(c_body, bfly_acc);
+        let mut emerge_clip = 0.0_f32;
+        let mut clip_k = 1.0_f32;
+        if g_chrys > 0.005 {
+            emerge_clip = 1.0 - smoothstep(0.65, 0.95, p.wing_unfurl);
+            let inside_cocoon = mix(
+                1.0 - smoothstep(-aa, aa, shell),
+                1.0,
+                smoothstep(-0.46 * g_chrys, -0.60 * g_chrys, cq.1),
+            );
+            clip_k = mix(1.0, inside_cocoon, emerge_clip);
+        }
+        let vis_k = (p.bfly_alpha * clip_k).clamp(0.0, 1.0);
+        bfly_comp = V4(
+            bfly_comp.0 * vis_k,
+            bfly_comp.1 * vis_k,
+            bfly_comp.2 * vis_k,
+            bfly_comp.3 * vis_k,
+        );
+        let mut out = premul_over(bfly_comp, acc);
+        if emerge_clip > 0.01 && shell_d < aa {
+            let veil_a = 0.34 * emerge_clip * (1.0 - smoothstep(-aa, aa, shell_d)) * bfly_comp.3;
+            out = over(out, V3(0.90, 0.95, 0.90), veil_a);
+        }
+        return out;
     }
 
     // Top-view 2.5D aeroelastic wing evaluation in back-to-front roll order
@@ -1476,36 +1570,160 @@ fn slot_poses(
     let t_in = mix(0.30, 0.21, z_cyc);
     let t_out = mix(0.25, 0.17, z_out);
     let t_perch = mix(0.26, 0.46, hash01(key, 13)).min(0.96 - t_in - t_out);
-    if f >= t_in + t_perch + t_out {
-        return ([p0, p1], 0);
-    }
-
     let sh = hash01(key, 14);
     let has_icon = icon.is_some();
     let ic = icon.unwrap_or([0.0; 4]);
-    // Perch style: 0 bask on the glass, 2 bask on an icon, 3 perch on an icon's top edge, 4 hang below an icon
-    let mut style = if has_icon {
-        if sh < 0.34 {
+    let can_hang_below = has_icon && (ic[1] + ic[3] + 2.0 * base_px <= vp.1);
+    // Perch style:
+    //   0 = bask open-winged on glass
+    //   2 = fly in & bask open-winged on icon
+    //   3 = fly in & perch closed-winged on icon's top edge
+    //   4 = fly in & hang upside-down below icon with NO cocoon
+    //   5 = chrysalis/cocoon appears from bottom of icon -> butterfly slides out -> hangs -> flies off!
+    let style = if has_icon {
+        if can_hang_below {
+            if sh < 0.24 {
+                2
+            } else if sh < 0.48 {
+                3
+            } else if sh < 0.76 {
+                4
+            } else {
+                5
+            }
+        } else if sh < 0.46 {
             2
-        } else if sh < 0.67 {
-            3
         } else {
-            4
+            3
         }
     } else {
         0
     };
-    // Not enough room to hang below an icon near the bottom edge (e.g. the dock): perch on top instead
-    if style == 4 && ic[1] + ic[3] + 2.0 * base_px > vp.1 {
-        style = 3;
-    }
+
     let z_land = if has_icon { 0.74 } else { 0.90 };
     let mut s_land = base_px * mix(0.52, 1.30, z_land) * size_var;
     if has_icon {
-        s_land = s_land.min(ic[2].max(ic[3]) * 1.05) * if style == 4 { 1.12 } else { 1.0 };
+        s_land =
+            s_land.min(ic[2].max(ic[3]) * 1.05) * if style == 4 || style == 5 { 1.12 } else { 1.0 };
     }
     let along = hash01(key, 15);
     let rest_ang = (hash01(key, 16) - 0.5) * 2.2;
+
+    if style == 5 {
+        // Chrysalis Eclosion Episode (no flying-in butterfly!):
+        //   0.00..0.08: jade chrysalis buds/descends from the bottom edge of the icon
+        //   0.08..0.25: closed chrysalis sways & matures (orange/dark wing hint becomes visible)
+        //   0.25..0.44: bottom splits open & butterfly slides downward out of the cocoon, unfurling wings
+        //   0.44..0.78: butterfly hangs beneath the open cocoon husk drying its wings
+        //   0.78..1.00: butterfly detaches & flies off while empty open cocoon lingers and fades out!
+        let t_eclose = mix(0.66, 0.86, hash01(key, 13));
+        if f >= t_eclose {
+            return ([p0, p1], 0);
+        }
+        let u_ec = f / t_eclose;
+        let anchor = V2(ic[0] + ic[2] * mix(0.32, 0.68, along), ic[1] + ic[3] - 1.0);
+        let sway = 0.065 * (t * 1.10 + along * TAU).sin() + 0.022 * (t * 2.6 + along * 3.0).sin();
+        let full_hang_pos = anchor.add(rot(V2(0.10 * m_side, 0.90).mul(s_land), sway));
+        let base_sweep = 1.32 + 0.10 * (hash01(key, 20) - 0.5);
+
+        if u_ec < 0.78 {
+            let chrys_grow = smoothstep(0.00, 0.08, u_ec).max(0.02);
+            let mature = smoothstep(0.13, 0.24, u_ec);
+            let open_t = smoothstep(0.24, 0.31, u_ec);
+            let slide_t = smoothstep(0.255, 0.44, u_ec);
+            let unfurl = smoothstep(0.26, 0.50, u_ec);
+            let bfly_vis = smoothstep(0.245, 0.29, u_ec);
+
+            let local_off = V2(
+                mix(0.02, 0.10, slide_t) * m_side,
+                mix(0.38, 0.90, slide_t),
+            )
+            .mul(s_land);
+
+            let mut warm_flex = 0.0_f32;
+            if u_ec > 0.66 {
+                warm_flex = -0.045 * ((u_ec - 0.66) / 0.12 * PI).sin();
+            }
+
+            p0.scale = s_land;
+            p0.z = z_land;
+            p0.side = true;
+            p0.anchor = anchor;
+            p0.pos = anchor.add(rot(local_off, sway));
+            p0.head = rot(V2(0.0, -1.0), sway);
+            p0.dorsal = rot(V2(m_side, 0.0), sway);
+            p0.sweep = mix(1.48, base_sweep, unfurl) + warm_flex;
+            p0.chrys = chrys_grow;
+            p0.chrys_stage = mature + open_t;
+            p0.wing_unfurl = unfurl;
+            p0.bfly_alpha = bfly_vis;
+            p0.legs = slide_t > 0.34;
+            p0.shadow = mix(0.16, 0.30, bfly_vis) * smoothstep(0.0, 0.08, u_ec);
+            p0.shadow_off = SHADOW_DIR.mul(0.10 * s_land);
+            p0.alpha = smoothstep(0.00, 0.04, u_ec);
+            return ([p0, p1], 1);
+        }
+
+        // Stage 4 (0.78..1.00): butterfly takes off along `path_out` while the empty open cocoon
+        // husk remains hanging from the icon and gently fades out!
+        let t_fly_frac = 0.22 * t_eclose;
+        let u_out = ((u_ec - 0.78) / 0.22).clamp(0.0, 1.0);
+        let s = u_out * u_out;
+        let path_out = make_path(
+            anchor.add(V2(0.10 * m_side, 0.90).mul(s_land)),
+            exitp,
+            hash01(key, 30),
+            wav_ph + 1.7,
+        );
+        let xf_out = (0.40 / (t_fly_frac * per).max(0.5)).clamp(0.04, 0.45);
+        let fl = flap(t, key);
+        let lift = smoothstep(0.0, 0.20, u_out);
+        p0.z = mix(z_land, z_out, s);
+        p0.scale = mix(s_land, s_exit, s);
+        let roll = apply_flight_frame(&mut p0, &path_out, s, s.max(0.005), &fl, t, key, lift);
+        p0.fore_elev = fl.fore_elev;
+        p0.hind_elev = fl.hind_elev;
+        p0.fore_omega = fl.fore_omega;
+        p0.fore_alpha = fl.fore_alpha;
+        p0.roll = roll * lift;
+        p0.pitch = fl.pitch;
+        p0.set_flight_shadow();
+        p0.shadow = mix(0.30, p0.shadow, lift);
+        p0.shadow_off = SHADOW_DIR.mul(0.10 * s_land).mix(p0.shadow_off, lift);
+        p0.alpha = if u_out < xf_out {
+            smoothstep(0.0, xf_out, u_out)
+        } else {
+            1.0
+        };
+
+        // Empty open cocoon husk (+ cross-fading hanging butterfly during the initial `xf_out` detach)
+        let husk_alpha = 1.0 - smoothstep(0.32, 0.90, u_out);
+        if husk_alpha > 0.004 {
+            let bfly_remain = 1.0 - smoothstep(0.0, xf_out, u_out);
+            p1.scale = s_land;
+            p1.z = z_land;
+            p1.side = true;
+            p1.anchor = anchor;
+            p1.pos = full_hang_pos;
+            p1.head = rot(V2(0.0, -1.0), sway);
+            p1.dorsal = rot(V2(m_side, 0.0), sway);
+            p1.sweep = base_sweep;
+            p1.chrys = 1.0;
+            p1.chrys_stage = 2.0;
+            p1.wing_unfurl = 1.0;
+            p1.bfly_alpha = bfly_remain;
+            p1.legs = bfly_remain > 0.25;
+            p1.shadow = mix(0.12, 0.30, bfly_remain);
+            p1.shadow_off = SHADOW_DIR.mul(0.10 * s_land);
+            p1.alpha = husk_alpha;
+            return ([p0, p1], 2);
+        }
+        return ([p0, p1], 1);
+    }
+
+    if f >= t_in + t_perch + t_out {
+        return ([p0, p1], 0);
+    }
 
     let mut perch = Pose::blank(key);
     perch.scale = s_land;
@@ -1523,16 +1741,10 @@ fn slot_poses(
             perch.anchor.add(V2(0.0, -0.16 * s_land))
         }
         _ => {
+            // Flying-in hang (`style == 4`): hangs directly from the bottom edge of the icon with NO cocoon!
             perch.anchor = V2(ic[0] + ic[2] * mix(0.32, 0.68, along), ic[1] + ic[3] - 1.0);
-            perch.chrys = hash01(key, 18) < 0.62;
-            perch.anchor.add(
-                if perch.chrys {
-                    V2(0.10 * m_side, 0.90)
-                } else {
-                    V2(0.0, 0.25)
-                }
-                .mul(s_land),
-            )
+            perch.chrys = 0.0;
+            perch.anchor.add(V2(0.0, 0.25 * s_land))
         }
     };
     perch.pos = q_pos;
@@ -1657,7 +1869,7 @@ fn render_pose(px: V2, p: &Pose, irreg: f32, eff_int: f32) -> V4 {
     }
     let d = px.sub(p.pos);
     let s = p.scale.max(1.0);
-    let reach = s * if p.chrys { 2.1 } else { 1.60 } + p.shadow_off.len() + 4.0;
+    let reach = s * if p.chrys > 0.005 { 2.1 } else { 1.60 } + p.shadow_off.len() + 4.0;
     if d.dot(d) > reach * reach {
         return V4::default();
     }
@@ -1683,8 +1895,13 @@ fn render_pose(px: V2, p: &Pose, irreg: f32, eff_int: f32) -> V4 {
     if p.shadow > 0.003 && res.3 < 0.995 {
         let ds = d.sub(p.shadow_off);
         let qs = V2(ds.dot(p.dorsal), ds.dot(p.head)).mul(1.0 / s);
+        let anchor_qs = V2(
+            p.anchor.sub(p.pos).sub(p.shadow_off).dot(p.dorsal),
+            p.anchor.sub(p.pos).sub(p.shadow_off).dot(p.head),
+        )
+        .mul(1.0 / s);
         let blur = 0.04 + p.shadow_off.len() / s * 0.18;
-        let sil = silhouette(qs, p, &v, blur);
+        let sil = silhouette(qs, p, &v, blur, anchor_qs);
         let sa = sil * p.shadow * mix(0.55, 1.0, eff_int) * p.alpha;
         let k = sa * (1.0 - res.3);
         res = V4(
@@ -1788,7 +2005,17 @@ fn pack_pose(p: &Pose, origin: V2) -> SdfPrimitiveInstance {
     let anchor = p.anchor.add(origin);
     let mat_id = ShaderMaterialId::GlobalMonarchButterflies as u32 as f32;
     let (start_w, end_y, border_x, params) = if p.side {
-        (1.0, p.sweep, p.light, [0.0, 0.0, 0.0, mat_id])
+        let side_params = if p.chrys > 0.005 {
+            [
+                p.chrys_stage.clamp(0.0, 2.0),
+                p.wing_unfurl.clamp(0.0, 1.0),
+                p.bfly_alpha.clamp(0.0, 1.0),
+                mat_id,
+            ]
+        } else {
+            [0.0, 1.0, 1.0, mat_id]
+        };
+        (1.0, p.sweep, p.light, side_params)
     } else {
         (
             p.fore_elev,
@@ -1806,7 +2033,7 @@ fn pack_pose(p: &Pose, origin: V2) -> SdfPrimitiveInstance {
         fill_color_end: [if p.side { 1.0 } else { 0.0 }, end_y, p.z, p.alpha],
         border_color: [
             border_x,
-            if p.chrys { 1.0 } else { 0.0 },
+            p.chrys.clamp(0.0, 1.0),
             if p.legs { 1.0 } else { 0.0 },
             p.seed as f32,
         ],
@@ -2133,5 +2360,95 @@ mod tests {
         let p2 = butterfly_positions_seeded(412.0, 860.0, 4.2, params, &NONE, 2);
         assert_ne!(p1, p2, "different home screen flock seeds must yield distinct butterfly positions");
         assert_ne!(p0, p1, "seeded screen flock must differ from seed 0");
+    }
+
+    #[test]
+    fn flying_hang_has_no_cocoon_and_cocoon_eclosion_slides_butterfly_out_hangs_and_flies_off() {
+        let vp = V2(400.0, 860.0);
+        let base_px = 0.072 * 400.0;
+        let icon = Some([160.0, 260.0, 72.0, 72.0]);
+        let mut found_fly_hang = false;
+        let mut found_eclosion = false;
+
+        // Scan cycles of slot 0 to verify both `style == 4` (fly-in hang, NEVER has cocoon) and
+        // `style == 5` (cocoon appears -> butterfly slides out -> hangs -> flies off)!
+        let per = period(0);
+        let phase0 = hash01(0, 11);
+        for cyc in 0..300u32 {
+            let key = cycle_key(0, cyc);
+            if !cycle_perches(key) {
+                continue;
+            }
+            let sh = hash01(key, 14);
+            let t_cyc_start = ((cyc as f32) - phase0).max(0.0) * per + 0.001;
+            if (cyc as f32) < phase0 {
+                continue;
+            }
+
+            if (0.48..0.76).contains(&sh) {
+                // `style == 4`: flying-in hang — must fly in at start (`!side`) and hang with NO cocoon (`chrys == 0`)!
+                let (p_early, n_early) = slot_poses(0, 0, t_cyc_start + 0.05 * per, vp, base_px, 0.5, icon);
+                let (p_mid, n_mid) = slot_poses(0, 0, t_cyc_start + 0.42 * per, vp, base_px, 0.5, icon);
+                assert!(n_early >= 1 && !p_early[0].side && p_early[0].chrys == 0.0);
+                assert!(n_mid >= 1 && p_mid[0].side && p_mid[0].chrys == 0.0);
+                found_fly_hang = true;
+            } else if sh >= 0.76 && !found_eclosion {
+                // `style == 5`: chrysalis eclosion!
+                let t_eclose = mix(0.66, 0.86, hash01(key, 13));
+                let t_at = |u_ec: f32| t_cyc_start + (u_ec * t_eclose) * per;
+
+                // 1. Stage 1 (`u_ec = 0.10`): closed jade cocoon hanging at icon bottom, NO butterfly out yet!
+                let (p_closed, n_closed) = slot_poses(0, 0, t_at(0.10), vp, base_px, 0.5, icon);
+                assert_eq!(n_closed, 1);
+                assert!(
+                    p_closed[0].side
+                        && p_closed[0].chrys > 0.95
+                        && p_closed[0].chrys_stage < 0.5
+                        && p_closed[0].bfly_alpha == 0.0,
+                    "Stage 1 must show intact closed cocoon with butterfly still inside"
+                );
+                // Verify closed cocoon renders jade-green pixels right below the icon bottom (`y = 332 + ~12`)
+                let ax = p_closed[0].anchor.0;
+                let ay = p_closed[0].anchor.1;
+                let c_jade = render_pose(V2(ax, ay + 0.40 * p_closed[0].scale), &p_closed[0], 0.5, 1.0);
+                assert!(
+                    c_jade.3 > 0.70 && c_jade.1 > c_jade.0 && c_jade.1 > c_jade.2,
+                    "closed monarch chrysalis must render jade-green pixels below icon: {c_jade:?}"
+                );
+
+                // 2. Stage 2 (`u_ec = 0.30` -> `0.40`): cocoon opens and butterfly slides downward!
+                let (p_slide0, _) = slot_poses(0, 0, t_at(0.28), vp, base_px, 0.5, icon);
+                let (p_slide1, _) = slot_poses(0, 0, t_at(0.38), vp, base_px, 0.5, icon);
+                let (p_hang, _) = slot_poses(0, 0, t_at(0.60), vp, base_px, 0.5, icon);
+                assert!(
+                    p_slide1[0].pos.1 > p_slide0[0].pos.1 + 3.0
+                        && p_hang[0].pos.1 > p_slide1[0].pos.1 + 2.0,
+                    "butterfly must slide downward out of the cocoon ({} -> {} -> {})",
+                    p_slide0[0].pos.1,
+                    p_slide1[0].pos.1,
+                    p_hang[0].pos.1
+                );
+                assert!(
+                    p_hang[0].chrys > 0.99
+                        && p_hang[0].chrys_stage > 1.95
+                        && p_hang[0].wing_unfurl > 0.99
+                        && p_hang[0].bfly_alpha > 0.99,
+                    "Stage 3 must hang full-sized beneath the open cocoon"
+                );
+
+                // 3. Stage 4 (`u_ec = 0.92`): butterfly has flown off (`!p0.side`, `p0.chrys == 0`)!
+                let (p_fly, n_fly) = slot_poses(0, 0, t_at(0.92), vp, base_px, 0.5, icon);
+                assert!(
+                    n_fly >= 1 && !p_fly[0].side && p_fly[0].chrys == 0.0,
+                    "Stage 4 butterfly must fly off in top-view 2.5D flight without carrying the cocoon"
+                );
+                found_eclosion = true;
+            }
+            if found_fly_hang && found_eclosion {
+                break;
+            }
+        }
+        assert!(found_fly_hang, "must observe fly-in hanging cycles without cocoon");
+        assert!(found_eclosion, "must observe cocoon appearance + butterfly slide-out + hang + fly-off cycles");
     }
 }

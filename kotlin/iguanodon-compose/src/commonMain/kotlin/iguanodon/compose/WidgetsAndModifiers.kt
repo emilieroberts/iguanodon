@@ -874,6 +874,11 @@ enum class IguanodonShaderMaterialId(val id: Int, val displayName: String) {
     GlobalCandlelight(20, "Global Candlelight"),
     TranslucentJellyfish(21, "Translucent Jellyfish"),
     GlobalMonarchButterflies(22, "Global Monarch Butterflies"),
+    GlobalFireflies(23, "Global Fireflies"),
+    GlobalSnowflakes(24, "Global Snowflakes"),
+    GlobalSwallows(25, "Global Swallows"),
+    GlobalHearts(26, "Global Hearts"),
+    GlobalFrost(27, "Global Frost"),
 }
 
 fun Modifier.frostedGlass(
@@ -1084,13 +1089,76 @@ fun Modifier.globalRaindropsShader(
     shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
 )
 
+fun Modifier.globalRaindropsShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier = copyWith(
+    borderRgba = packMonarchFlockMetadata(flockSeed, paused),
+    shaderId = IguanodonShaderMaterialId.GlobalRaindrops.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
 fun Modifier.globalFogShader(
     intensity: Float = 0.68f,
     density: Float = 0.50f,
     irregularity: Float = 0.50f,
     sizeScale: Float = 1.00f,
+    speed: Float = 0.90f,
 ): Modifier = copyWith(
+    cornerRadiusDp = 1.0f + speed.coerceIn(0.05f, 1.00f),
     shaderId = IguanodonShaderMaterialId.GlobalFog.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+fun Modifier.globalFogShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+    speed: Float = 0.90f,
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier = copyWith(
+    borderRgba = packMonarchFlockMetadata(flockSeed, paused),
+    cornerRadiusDp = 1.0f + speed.coerceIn(0.05f, 1.00f),
+    shaderId = IguanodonShaderMaterialId.GlobalFog.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+    shaderP1 = density.coerceIn(0.0f, 1.0f),
+    shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+)
+
+internal fun packSmokeSpeedAndBlackness(speed: Float, blackness: Float): Float {
+    val spdQ = (speed.coerceIn(0.05f, 1.00f) * 1000f + 0.5f).toInt().coerceIn(50, 1000)
+    val blkQ = (blackness.coerceIn(0.00f, 1.00f) * 1000f + 0.5f).toInt().coerceIn(0, 1000)
+    return 10.0f + (spdQ * 2000 + blkQ).toFloat()
+}
+
+fun Modifier.globalRisingSmokeShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
+    speed: Float = 0.70f,
+    blackness: Float = 0.35f,
+    primaryColor: Color = Color(0xFFECF2FA),
+    secondaryColor: Color = Color(0xFF5D6878),
+    rainbowCycle: Boolean = false,
+): Modifier = copyWith(
+    bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+    borderRgba = secondaryColor.copy(alpha = 1.0f).toArgb(),
+    cornerRadiusDp = packSmokeSpeedAndBlackness(speed, blackness),
+    shaderId = IguanodonShaderMaterialId.GlobalRisingSmoke.id.toByte(),
     shaderP0 = intensity.coerceIn(0.08f, 1.0f),
     shaderP1 = density.coerceIn(0.0f, 1.0f),
     shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
@@ -1102,8 +1170,35 @@ fun Modifier.globalRisingSmokeShader(
     density: Float = 0.50f,
     irregularity: Float = 0.50f,
     sizeScale: Float = 1.00f,
+    speed: Float = 0.70f,
+    blackness: Float = 0.35f,
+    primaryColor: Color = Color(0xFFECF2FA),
+    secondaryColor: Color = Color(0xFF5D6878),
+    rainbowCycle: Boolean = false,
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier {
+    val secRgb24 = secondaryColor.copy(alpha = 1.0f).toArgb() and 0x00FF_FFFF
+    return copyWith(
+        bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+        borderRgba = packMonarchFlockMetadata(flockSeed, paused),
+        borderW = secRgb24.toFloat() + 1.0f,
+        cornerRadiusDp = packSmokeSpeedAndBlackness(speed, blackness),
+        shaderId = IguanodonShaderMaterialId.GlobalRisingSmoke.id.toByte(),
+        shaderP0 = intensity.coerceIn(0.08f, 1.0f),
+        shaderP1 = density.coerceIn(0.0f, 1.0f),
+        shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
+        shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
+    )
+}
+
+fun Modifier.globalCandlelightShader(
+    intensity: Float = 0.68f,
+    density: Float = 0.50f,
+    irregularity: Float = 0.50f,
+    sizeScale: Float = 1.00f,
 ): Modifier = copyWith(
-    shaderId = IguanodonShaderMaterialId.GlobalRisingSmoke.id.toByte(),
+    shaderId = IguanodonShaderMaterialId.GlobalCandlelight.id.toByte(),
     shaderP0 = intensity.coerceIn(0.08f, 1.0f),
     shaderP1 = density.coerceIn(0.0f, 1.0f),
     shaderP2 = irregularity.coerceIn(0.0f, 1.0f),
@@ -1115,7 +1210,10 @@ fun Modifier.globalCandlelightShader(
     density: Float = 0.50f,
     irregularity: Float = 0.50f,
     sizeScale: Float = 1.00f,
+    flockSeed: Int,
+    paused: Boolean = false,
 ): Modifier = copyWith(
+    borderRgba = packMonarchFlockMetadata(flockSeed, paused),
     shaderId = IguanodonShaderMaterialId.GlobalCandlelight.id.toByte(),
     shaderP0 = intensity.coerceIn(0.08f, 1.0f),
     shaderP1 = density.coerceIn(0.0f, 1.0f),
@@ -1180,6 +1278,308 @@ fun Modifier.globalMonarchButterfliesShader(
     shaderP2 = variation.coerceIn(0.0f, 1.0f),
     shaderP3 = sizeScale.coerceIn(0.40f, 2.00f),
 )
+
+/**
+ * Full-screen **Global Fireflies** overlay (`ShaderMaterialId::GlobalFireflies = 23`):
+ * small nearly-invisible beetles meander across 3D perspective depth planes and occasionally warm
+ * gently into a flickering bioluminescent glow, sustaining it as they fly before fading out.
+ */
+fun Modifier.globalFirefliesShader(
+    intensity: Float = 0.90f,
+    density: Float = 0.55f,
+    glowDuration: Float = 0.50f,
+    speed: Float = 1.00f,
+    sizeScale: Float = 1.00f,
+    primaryColor: Color = Color(0xFFC8FF3C),
+    secondaryColor: Color = Color(0xFF5CEB24),
+    rainbowCycle: Boolean = false,
+): Modifier = copyWith(
+    bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+    borderRgba = secondaryColor.copy(alpha = 1.0f).toArgb(),
+    cornerRadiusDp = sizeScale.coerceIn(0.50f, 1.70f),
+    shaderId = IguanodonShaderMaterialId.GlobalFireflies.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.15f, 1.0f),
+    shaderP1 = density.coerceIn(0.10f, 1.0f),
+    shaderP2 = glowDuration.coerceIn(0.0f, 1.0f),
+    shaderP3 = speed.coerceIn(0.50f, 1.70f),
+)
+
+/**
+ * Per-screen **3D Fireflies** swarm overlay (`ShaderMaterialId::GlobalFireflies = 23`):
+ * pins an independent 3D firefly swarm (`flockSeed`, e.g. `pageIndex + 1`) to a specific Home
+ * Screen page so fireflies move, slide, and 3D-rotate with their initial screen, pause off-screen,
+ * and lazy-evict when `>= 2` screens away.
+ */
+fun Modifier.globalFirefliesShader(
+    intensity: Float = 0.90f,
+    density: Float = 0.55f,
+    glowDuration: Float = 0.50f,
+    speed: Float = 1.00f,
+    sizeScale: Float = 1.00f,
+    primaryColor: Color = Color(0xFFC8FF3C),
+    secondaryColor: Color = Color(0xFF5CEB24),
+    rainbowCycle: Boolean = false,
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier {
+    val secRgb24 = secondaryColor.copy(alpha = 1.0f).toArgb() and 0x00FF_FFFF
+    return copyWith(
+        bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+        borderRgba = packMonarchFlockMetadata(flockSeed, paused),
+        borderW = secRgb24.toFloat() + 1.0f,
+        cornerRadiusDp = sizeScale.coerceIn(0.50f, 1.70f),
+        shaderId = IguanodonShaderMaterialId.GlobalFireflies.id.toByte(),
+        shaderP0 = intensity.coerceIn(0.15f, 1.0f),
+        shaderP1 = density.coerceIn(0.10f, 1.0f),
+        shaderP2 = glowDuration.coerceIn(0.0f, 1.0f),
+        shaderP3 = speed.coerceIn(0.50f, 1.70f),
+    )
+}
+
+enum class SnowOverlayRenderMode(val code: Int) {
+    /** Renders both falling snowflakes and snow piles on sibling icons. */
+    Full(0),
+    /** Renders only snow piles on sibling icons (used per Home page so caps 3D-rotate with the page). */
+    IconCapsOnly(1),
+    /** Renders only full-screen falling snowflakes. */
+    FallingOnly(2),
+}
+
+internal fun packSnowOverlayMetadata(
+    flockSeed: Int,
+    paused: Boolean,
+    renderMode: SnowOverlayRenderMode,
+): Int {
+    val magic = 0xA400_0000.toInt()
+    val pauseBit = if (paused) 0x4000_0000 else 0
+    val modeBits = (renderMode.code and 0x3) shl 24
+    return magic or pauseBit or modeBits or (flockSeed and 0x00FF_FFFF)
+}
+
+/**
+ * Full-screen **Global Snowflakes** overlay (`ShaderMaterialId::GlobalSnowflakes = 24`):
+ * multi-layered 6-fold hexagonal snowflakes drift gently down with rotation, back-and-forth
+ * pendulum flutter, and wind drift, while slowly piling up and melting on top of icons & folders.
+ */
+fun Modifier.globalSnowflakesShader(
+    meltDuration: Float = 0.55f,
+    density: Float = 0.55f,
+    wind: Float = 0.30f,
+    sizeScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalSnowflakes.id.toByte(),
+    shaderP0 = meltDuration.coerceIn(0.10f, 1.0f),
+    shaderP1 = density.coerceIn(0.10f, 1.0f),
+    shaderP2 = wind.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+)
+
+/**
+ * Scoped **Global Snowflakes** overlay supporting per-page 3D-rotating icon snow caps
+ * ([SnowOverlayRenderMode.IconCapsOnly]) and edge-to-edge falling snow ([SnowOverlayRenderMode.FallingOnly]).
+ */
+fun Modifier.globalSnowflakesShader(
+    meltDuration: Float = 0.55f,
+    density: Float = 0.55f,
+    wind: Float = 0.30f,
+    sizeScale: Float = 1.00f,
+    flockSeed: Int,
+    paused: Boolean = false,
+    renderMode: SnowOverlayRenderMode = SnowOverlayRenderMode.Full,
+): Modifier = copyWith(
+    borderRgba = packSnowOverlayMetadata(flockSeed, paused, renderMode),
+    shaderId = IguanodonShaderMaterialId.GlobalSnowflakes.id.toByte(),
+    shaderP0 = meltDuration.coerceIn(0.10f, 1.0f),
+    shaderP1 = density.coerceIn(0.10f, 1.0f),
+    shaderP2 = wind.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+)
+
+internal fun packSwallowPageMetadata(pageIndex: Int, isCurrentPage: Boolean): Int {
+    val magic = 0xA800_0000.toInt()
+    val currentBit = if (isCurrentPage) 0x4000_0000 else 0
+    return magic or currentBit or (pageIndex.coerceAtLeast(0) and 0x00FF_FFFF)
+}
+
+/**
+ * Full-screen **Global Swallows** overlay (`ShaderMaterialId::GlobalSwallows = 25`):
+ * an intermittent flock of swallows sweeps across the screen in cohesive 3D banking, twisting,
+ * and rolling aerial formations, alternating rapid swept-wing beats with crescent glides.
+ */
+fun Modifier.globalSwallowsShader(
+    speed: Float = 0.45f,
+    flockDensity: Float = 0.58f,
+    frequency: Float = 0.55f,
+    birdCountScale: Float = 1.00f,
+): Modifier = copyWith(
+    shaderId = IguanodonShaderMaterialId.GlobalSwallows.id.toByte(),
+    shaderP0 = speed.coerceIn(0.15f, 1.0f),
+    shaderP1 = flockDensity.coerceIn(0.10f, 1.0f),
+    shaderP2 = frequency.coerceIn(0.0f, 1.0f),
+    shaderP3 = birdCountScale.coerceIn(0.50f, 1.70f),
+)
+
+/**
+ * Per-page **Global Swallows** overlay (`ShaderMaterialId::GlobalSwallows = 25`):
+ * pins the active swallow flock episode to whichever Home Screen page it arrived on so switching
+ * screens keeps the active swallows on their page (sliding and 3D-rotating with it), leaves new
+ * screens empty sky, and seamlessly carries any boundary-crossing swallows (`x < 0` or `x > w`)
+ * across the seam onto neighboring pages.
+ */
+fun Modifier.globalSwallowsShader(
+    speed: Float = 0.45f,
+    flockDensity: Float = 0.58f,
+    frequency: Float = 0.55f,
+    birdCountScale: Float = 1.00f,
+    pageIndex: Int,
+    isCurrentPage: Boolean = true,
+): Modifier = copyWith(
+    borderRgba = packSwallowPageMetadata(pageIndex, isCurrentPage),
+    shaderId = IguanodonShaderMaterialId.GlobalSwallows.id.toByte(),
+    shaderP0 = speed.coerceIn(0.15f, 1.0f),
+    shaderP1 = flockDensity.coerceIn(0.10f, 1.0f),
+    shaderP2 = frequency.coerceIn(0.0f, 1.0f),
+    shaderP3 = birdCountScale.coerceIn(0.50f, 1.70f),
+)
+
+/**
+ * Full-screen **Global 3D Hearts** overlay (`ShaderMaterialId::GlobalHearts = 26`):
+ * small, plump 3D Valentine's Day hearts gently pulse and float upward from the bottom edge like
+ * helium balloons, wafting side to side across multi-plane depths and occasionally (~10%) bumping
+ * into an icon and sliding around its side to continue upward.
+ */
+fun Modifier.globalHeartsShader(
+    speed: Float = 0.50f,
+    density: Float = 0.50f,
+    wind: Float = 0.25f,
+    sizeScale: Float = 1.00f,
+    iconBumpChance: Float = 0.15f,
+    primaryColor: Color = Color(0xFFFF0000),
+    secondaryColor: Color = Color(0xFF8F0000),
+    rainbowCycle: Boolean = false,
+): Modifier = copyWith(
+    bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+    borderRgba = secondaryColor.copy(alpha = 1.0f).toArgb(),
+    cornerRadiusDp = iconBumpChance.coerceIn(0.0f, 1.0f) + 1.0f,
+    shaderId = IguanodonShaderMaterialId.GlobalHearts.id.toByte(),
+    shaderP0 = speed.coerceIn(0.15f, 1.0f),
+    shaderP1 = density.coerceIn(0.10f, 1.0f),
+    shaderP2 = wind.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+)
+
+enum class HeartDepthLayer(val code: Int) {
+    /** Renders all 3D hearts regardless of Z depth (`depth_k`). */
+    All(0),
+    /** Renders distant/background 3D hearts (`depth_k < ICON_DEPTH_PLANE`) behind app icons. */
+    BehindIcons(1),
+    /** Renders foreground & icon-plane 3D hearts (`depth_k >= ICON_DEPTH_PLANE`) in front of app icons. */
+    InFrontOfIcons(2),
+    /** Registers sibling icon obstacle bounds (e.g. stationary Dock icons) without spawning/rendering hearts. */
+    ShelvesOnly(3),
+}
+
+internal fun packHeartOverlayMetadata(
+    flockSeed: Int,
+    paused: Boolean,
+    depthLayer: HeartDepthLayer,
+): Int {
+    val magic = 0xAC00_0000.toInt()
+    val pauseBit = if (paused) 0x4000_0000 else 0
+    val layerBits = (depthLayer.code and 0x3) shl 24
+    return magic or pauseBit or layerBits or (flockSeed and 0x00FF_FFFF)
+}
+
+/**
+ * Per-screen **3D Hearts** overlay (`ShaderMaterialId::GlobalHearts = 26`):
+ * pins an independent rising 3D Valentine heart bouquet (`flockSeed`, e.g. `pageIndex + 1`) to a
+ * specific Home Screen page so hearts move, slide, and 3D-rotate with their screen, bump around
+ * that screen's icons (`iconBumpChance` in `0.0f..1.0f`, default `0.15f` = 15%, shifting Z level
+ * to pass in front or behind if wedged for 5 bumps), pause off-screen, and lazy-evict `>= 2` screens away.
+ */
+fun Modifier.globalHeartsShader(
+    speed: Float = 0.50f,
+    density: Float = 0.50f,
+    wind: Float = 0.25f,
+    sizeScale: Float = 1.00f,
+    iconBumpChance: Float = 0.15f,
+    primaryColor: Color = Color(0xFFFF0000),
+    secondaryColor: Color = Color(0xFF8F0000),
+    rainbowCycle: Boolean = false,
+    flockSeed: Int,
+    paused: Boolean = false,
+    depthLayer: HeartDepthLayer = HeartDepthLayer.All,
+): Modifier {
+    val secRgb24 = secondaryColor.copy(alpha = 1.0f).toArgb() and 0x00FF_FFFF
+    return copyWith(
+        bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+        borderRgba = packHeartOverlayMetadata(flockSeed, paused, depthLayer),
+        borderW = secRgb24.toFloat() + 1.0f,
+        cornerRadiusDp = iconBumpChance.coerceIn(0.0f, 1.0f) + 1.0f,
+        shaderId = IguanodonShaderMaterialId.GlobalHearts.id.toByte(),
+        shaderP0 = speed.coerceIn(0.15f, 1.0f),
+        shaderP1 = density.coerceIn(0.10f, 1.0f),
+        shaderP2 = wind.coerceIn(0.0f, 1.0f),
+        shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+    )
+}
+
+/**
+ * Full-screen **Global Frost Ferns** overlay (`ShaderMaterialId::GlobalFrost = 27`):
+ * translucent feathery dendritic frost ferns grow slowly across the glass and sublimate/fade out
+ * over time. Defaults to crisp white & cool silver-grey ice crystals.
+ */
+fun Modifier.globalFrostShader(
+    intensity: Float = 0.38f,
+    growthRate: Float = 0.35f,
+    meltRate: Float = 0.35f,
+    sizeScale: Float = 1.00f,
+    translucency: Float = 0.62f,
+    primaryColor: Color = Color(0xFFF7FAFF),
+    secondaryColor: Color = Color(0xFF575F6B),
+    rainbowCycle: Boolean = false,
+): Modifier = copyWith(
+    bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+    borderRgba = secondaryColor.copy(alpha = 1.0f).toArgb(),
+    cornerRadiusDp = translucency.coerceIn(0.15f, 0.90f) + 1.0f,
+    shaderId = IguanodonShaderMaterialId.GlobalFrost.id.toByte(),
+    shaderP0 = intensity.coerceIn(0.15f, 1.0f),
+    shaderP1 = growthRate.coerceIn(0.10f, 1.0f),
+    shaderP2 = meltRate.coerceIn(0.0f, 1.0f),
+    shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+)
+
+/**
+ * Per-screen **Frost Ferns** overlay (`ShaderMaterialId::GlobalFrost = 27`):
+ * pins an independent crystalline frost fern growth & melting state (`flockSeed`, e.g. `pageIndex + 1`)
+ * to a specific Home Screen page so frost ferns slide and 3D-rotate with their screen, pause
+ * off-screen, and lazy-evict `>= 2` screens away. Always remains translucent (`alpha <= 0.84`).
+ */
+fun Modifier.globalFrostShader(
+    intensity: Float = 0.38f,
+    growthRate: Float = 0.35f,
+    meltRate: Float = 0.35f,
+    sizeScale: Float = 1.00f,
+    translucency: Float = 0.62f,
+    primaryColor: Color = Color(0xFFF7FAFF),
+    secondaryColor: Color = Color(0xFF575F6B),
+    rainbowCycle: Boolean = false,
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier {
+    val secRgb24 = secondaryColor.copy(alpha = 1.0f).toArgb() and 0x00FF_FFFF
+    return copyWith(
+        bgRgba = primaryColor.copy(alpha = if (rainbowCycle) 0.50f else 1.0f).toArgb(),
+        borderRgba = packMonarchFlockMetadata(flockSeed, paused),
+        borderW = secRgb24.toFloat() + 1.0f,
+        cornerRadiusDp = translucency.coerceIn(0.15f, 0.90f) + 1.0f,
+        shaderId = IguanodonShaderMaterialId.GlobalFrost.id.toByte(),
+        shaderP0 = intensity.coerceIn(0.15f, 1.0f),
+        shaderP1 = growthRate.coerceIn(0.10f, 1.0f),
+        shaderP2 = meltRate.coerceIn(0.0f, 1.0f),
+        shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+    )
+}
 
 fun Modifier.polygonShape(
     sides: Float,

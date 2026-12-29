@@ -62,7 +62,7 @@ void main() {
             } else if (theme_ctrl_fire) {
                 halo = max(halo, 24.0);
             }
-            float top_halo = rises_up ? max(halo, 128.0) : (theme_ctrl_fire ? max(halo, 28.0) : halo);
+            float top_halo = rises_up ? max(halo, 156.0) : (theme_ctrl_fire ? max(halo, 28.0) : halo);
             q_min = vec2(inst.rect.x - halo, inst.rect.y - top_halo);
             q_max = inst.rect.xy + inst.rect.zw + vec2(halo);
 
@@ -75,7 +75,7 @@ void main() {
                 abs(inst.clip_rect.w - inst.rect.w) < 1.0;
             if (clip_is_self && ext_halo) {
                 c_min.x -= 52.0;
-                c_min.y -= (rises_up ? 128.0 : 52.0);
+                c_min.y -= (rises_up ? 156.0 : 52.0);
                 c_max += vec2(52.0);
             } else if (clip_is_self && theme_ctrl_fire) {
                 c_min.x -= 24.0;

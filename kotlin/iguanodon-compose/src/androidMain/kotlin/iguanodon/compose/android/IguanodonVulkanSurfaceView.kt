@@ -312,7 +312,7 @@ class IguanodonVulkanSurfaceView(
             session.onPointerCancel()
             session.waitGpuIdle()
         } else {
-            lastFrameNanos = monoNanos()
+            lastFrameNanos = 0L
             boostInteractive(280L)
         }
     }
@@ -398,6 +398,9 @@ class IguanodonVulkanSurfaceView(
                 requestRenderFrame()
             }
         }
+        // Keep Choreographer ticking gently during cold startup so an async Vulkan pipeline warm-up
+        // lights up the desktop on the very next VSync even when 0-FPS idle sleep is enabled.
+        interactiveUntilNanos = monoNanos() + 8_000_000_000L
 
         isFocusable = true
         isFocusableInTouchMode = true

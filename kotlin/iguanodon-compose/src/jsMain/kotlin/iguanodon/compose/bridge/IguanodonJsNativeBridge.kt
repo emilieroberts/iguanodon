@@ -180,4 +180,127 @@ actual object IguanodonNativeBridge {
     fun wasmMemoryBuffer(): dynamic {
         return wasm?.memory?.buffer
     }
+
+    private fun decodeUtf8FromWasm(ptr: Int, len: Int): String {
+        if (ptr == 0 || len <= 0) return ""
+        val buf = wasm?.memory?.buffer ?: return ""
+        val view = org.khronos.webgl.Uint8Array(buf, ptr, len)
+        val decoder = js("new TextDecoder('utf-8')")
+        return decoder.decode(view) as String
+    }
+
+    fun webgl2VertShaderSource(): String {
+        val ex = wasm ?: return ""
+        if (ex.iguanodon_webgl2_vert_shader_ptr == undefined) return ""
+        val ptr = (ex.iguanodon_webgl2_vert_shader_ptr() as Number).toInt()
+        val len = (ex.iguanodon_webgl2_vert_shader_len() as Number).toInt()
+        return decodeUtf8FromWasm(ptr, len)
+    }
+
+    fun webgl2FragShaderSource(): String {
+        val ex = wasm ?: return ""
+        if (ex.iguanodon_webgl2_frag_shader_ptr == undefined) return ""
+        val ptr = (ex.iguanodon_webgl2_frag_shader_ptr() as Number).toInt()
+        val len = (ex.iguanodon_webgl2_frag_shader_len() as Number).toInt()
+        return decodeUtf8FromWasm(ptr, len)
+    }
+
+    fun prepareGpuFrame(handle: Long, dtSec: Float, logicalWidth: Int, logicalHeight: Int): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_prepare_gpu_frame(handle.toInt(), dtSec, logicalWidth, logicalHeight) as Number).toInt()
+    }
+
+    fun gpuInstancesPtr(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_gpu_instances_ptr(handle.toInt()) as Number).toInt()
+    }
+
+    fun gpuInstanceTexRows(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_gpu_instance_tex_rows(handle.toInt()) as Number).toInt()
+    }
+
+    fun gpuTimeSec(handle: Long): Float {
+        val ex = wasm ?: return 0f
+        return (ex.iguanodon_gpu_time_sec(handle.toInt()) as Number).toFloat()
+    }
+
+    fun gpuPointerX(handle: Long): Float {
+        val ex = wasm ?: return 0f
+        return (ex.iguanodon_gpu_pointer_x(handle.toInt()) as Number).toFloat()
+    }
+
+    fun gpuPointerY(handle: Long): Float {
+        val ex = wasm ?: return 0f
+        return (ex.iguanodon_gpu_pointer_y(handle.toInt()) as Number).toFloat()
+    }
+
+    fun gpuClearArgb(handle: Long): Int {
+        val ex = wasm ?: return 0xFF0D0407.toInt()
+        return (ex.iguanodon_gpu_clear_argb(handle.toInt()) as Number).toInt()
+    }
+
+    fun glyphAtlasPtr(): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_glyph_atlas_ptr() as Number).toInt()
+    }
+
+    fun glyphAtlasWidth(): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_glyph_atlas_width() as Number).toInt()
+    }
+
+    fun glyphAtlasHeight(): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_glyph_atlas_height() as Number).toInt()
+    }
+
+    fun noiseLutPtr(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_noise_lut_ptr(handle.toInt()) as Number).toInt()
+    }
+
+    fun activeTextureGeneration(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_active_texture_generation(handle.toInt()) as Number).toInt()
+    }
+
+    fun activeTextureWidth(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_active_texture_width(handle.toInt()) as Number).toInt()
+    }
+
+    fun activeTextureHeight(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_active_texture_height(handle.toInt()) as Number).toInt()
+    }
+
+    fun activeTexturePtr(handle: Long): Int {
+        val ex = wasm ?: return 0
+        return (ex.iguanodon_active_texture_ptr(handle.toInt()) as Number).toInt()
+    }
+
+    fun iconAtlasGeneration(handle: Long): Int {
+        val ex = wasm ?: return 0
+        if (ex.iguanodon_icon_atlas_generation == undefined) return 0
+        return (ex.iguanodon_icon_atlas_generation(handle.toInt()) as Number).toInt()
+    }
+
+    fun iconAtlasWidth(handle: Long): Int {
+        val ex = wasm ?: return 0
+        if (ex.iguanodon_icon_atlas_width == undefined) return 0
+        return (ex.iguanodon_icon_atlas_width(handle.toInt()) as Number).toInt()
+    }
+
+    fun iconAtlasHeight(handle: Long): Int {
+        val ex = wasm ?: return 0
+        if (ex.iguanodon_icon_atlas_height == undefined) return 0
+        return (ex.iguanodon_icon_atlas_height(handle.toInt()) as Number).toInt()
+    }
+
+    fun iconAtlasPtr(handle: Long): Int {
+        val ex = wasm ?: return 0
+        if (ex.iguanodon_icon_atlas_ptr == undefined) return 0
+        return (ex.iguanodon_icon_atlas_ptr(handle.toInt()) as Number).toInt()
+    }
 }
