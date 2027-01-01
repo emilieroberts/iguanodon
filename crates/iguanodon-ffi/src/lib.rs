@@ -61,6 +61,7 @@ pub enum FfiOpcode {
     ClearTree = 0x1A,
     SetNodeTransform = 0x1B,
     SetNodeTransform2 = 0x1C,
+    SetPipelineCacheDir = 0x1D,
 }
 
 /// High-level command representation decoded from the flat binary FFI buffer.
@@ -155,6 +156,9 @@ pub enum DecodedCommand {
     SetNodeTransform {
         node_id: u64,
         transform: ApplierNodeTransform,
+    },
+    SetPipelineCacheDir {
+        path: String,
     },
 }
 
@@ -385,6 +389,11 @@ impl BinaryCommandEncoder {
             self.bytes
                 .extend_from_slice(&transform.rot_z_rad.to_le_bytes());
         }
+    }
+
+    pub fn encode_set_pipeline_cache_dir(&mut self, path: &str) {
+        self.bytes.push(FfiOpcode::SetPipelineCacheDir as u8);
+        self.write_str(path);
     }
 
     fn write_str(&mut self, s: &str) {
@@ -735,6 +744,10 @@ pub fn decode_command_buffer(buf: &[u8]) -> Result<Vec<DecodedCommand>, DecodeEr
                     },
                 });
             }
+            x if x == FfiOpcode::SetPipelineCacheDir as u8 => {
+                let path = read_str(&mut cursor)?;
+                cmds.push(DecodedCommand::SetPipelineCacheDir { path });
+            }
             other => return Err(DecodeError::UnknownOpcode(other)),
         }
     }
@@ -892,6 +905,9 @@ pub fn apply_commands_to_harness(
             DecodedCommand::SetNodeTransform { node_id, transform } => {
                 harness.applier_scene.ensure_node(node_id, 0).transform = transform;
                 applier_tree_dirty = true;
+            }
+            DecodedCommand::SetPipelineCacheDir { path } => {
+                harness.vk.set_pipeline_cache_dir(&path);
             }
         }
     }
@@ -2625,5 +2641,30 @@ mod tests {
         assert_eq!(harness.pending_reverse_events.len(), 1);
         assert_eq!(harness.pending_reverse_events[0].event_type, ReverseEventType::Click);
         assert_eq!(harness.pending_reverse_events[0].node_id, 422);
+    }
+
+    #[test]
+    fn test_set_pipeline_cache_dir_opcode_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "iguanodon_pcache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let dir_str = tmp_dir.to_string_lossy().into_owned();
+
+        let mut enc = BinaryCommandEncoder::new();
+        enc.encode_set_pipeline_cache_dir(&dir_str);
+        let decoded = decode_command_buffer(&enc.bytes).unwrap();
+        assert_eq!(
+            decoded,
+            vec![DecodedCommand::SetPipelineCacheDir {
+                path: dir_str.clone()
+            }]
+        );
+
+        let mut harness = IguanodonTestHarness::new(128.0, 96.0);
+        assert_eq!(apply_commands_to_harness(&mut harness, &enc.bytes).unwrap(), 1);
+        let _ = harness.render_frame_rgba(0.016, 128, 96);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

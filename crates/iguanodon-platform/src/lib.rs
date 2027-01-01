@@ -736,7 +736,11 @@ mod tests {
         assert!(report.hardware_vulkan_active);
         assert_eq!(report.lazy_list_total_items, 10_000);
         assert!(report.materialized_scene_nodes <= 64);
-        assert!(report.draw_calls_per_frame >= 50);
+        assert!(
+            (1..=32).contains(&report.draw_calls_per_frame),
+            "Expected batched tier draw calls in 1..=32, got {}",
+            report.draw_calls_per_frame
+        );
     }
 
     #[test]

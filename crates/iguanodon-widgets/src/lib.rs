@@ -127,8 +127,8 @@ pub fn push_gpu_text_glyphs_rot_yz(
             clip_rect: clip_arr,
             fill_color_start: col,
             fill_color_end: col,
-            border_color: [0.0; 4],
-            shadow_color: [0.0; 4],
+            border_color: q.meta,
+            shadow_color: [1414.0, 0.0, 0.0, 0.0],
             params: [0.0, 0.0, 2.0, mat],
         });
     }
@@ -3702,11 +3702,13 @@ pub struct DynamicImageAtlas {
     cursor_y: u32,
     shelf_h: u32,
     pub dirty: bool,
+    pub dirty_rects: Vec<[u32; 4]>,
+    pub full_reupload_needed: bool,
 }
 
 impl Default for DynamicImageAtlas {
     fn default() -> Self {
-        Self::new(1024, 1024)
+        Self::new(2048, 2048)
     }
 }
 
@@ -3723,6 +3725,8 @@ impl DynamicImageAtlas {
             cursor_y: 2,
             shelf_h: 0,
             dirty: false,
+            dirty_rects: Vec::new(),
+            full_reupload_needed: false,
         }
     }
 
@@ -3747,14 +3751,18 @@ impl DynamicImageAtlas {
         h
     }
 
-    fn grow_to_2048(&mut self) -> bool {
-        if self.width >= 2048 && self.height >= 2048 {
+    fn grow_atlas(&mut self) -> bool {
+        let next_dim = if self.width < 2048 || self.height < 2048 {
+            2048_u32
+        } else if self.width < 4096 || self.height < 4096 {
+            4096_u32
+        } else {
             return false;
-        }
+        };
         let old_w = self.width;
         let old_h = self.height;
-        let new_w = 2048_u32;
-        let new_h = 2048_u32;
+        let new_w = next_dim;
+        let new_h = next_dim;
         let mut next_pixels = vec![0_u8; (new_w as usize) * (new_h as usize) * 4];
         for y in 0..old_h {
             let src_off = (y as usize) * (old_w as usize) * 4;
@@ -3775,6 +3783,8 @@ impl DynamicImageAtlas {
         self.height = new_h;
         self.pixels_rgba8 = next_pixels;
         self.dirty = true;
+        self.full_reupload_needed = true;
+        self.dirty_rects.clear();
         true
     }
 
@@ -3824,13 +3834,15 @@ impl DynamicImageAtlas {
             self.shelf_h = 0;
         }
         if self.cursor_y + dst_h + pad > self.height {
-            if !self.grow_to_2048() {
+            if !self.grow_atlas() {
                 // Atlas completely full: reset & repack active frame entries cleanly
                 self.entries.clear();
                 self.pixels_rgba8.fill(0);
                 self.cursor_x = pad;
                 self.cursor_y = pad;
                 self.shelf_h = 0;
+                self.full_reupload_needed = true;
+                self.dirty_rects.clear();
             } else if self.cursor_x + dst_w + pad > self.width {
                 self.cursor_x = pad;
                 self.cursor_y += self.shelf_h + pad;
@@ -3854,6 +3866,9 @@ impl DynamicImageAtlas {
         self.cursor_x += dst_w + pad;
         self.shelf_h = self.shelf_h.max(dst_h);
         self.dirty = true;
+        if !self.full_reupload_needed {
+            self.dirty_rects.push([x0, y0, dst_w, dst_h]);
+        }
 
         let inv_w = 1.0 / (self.width as f32);
         let inv_h = 1.0 / (self.height as f32);
@@ -4031,6 +4046,35 @@ pub fn unpack_heart_overlay_meta(border_rgba: u32) -> Option<(u32, bool, u32)> {
     }
 }
 
+/// Bitmask & magic tag packing per-screen Herd Movement metadata into `visual.border_rgba`:
+/// - Bits `31,29..24` (`0xBF00_0000`) == `0xB200_0000`: herd overlay metadata present.
+/// - Bit `30` (`0x4000_0000`): `paused` flag.
+/// - Bits `23..16` (`0x00FF_0000`): 8-bit `animal_code` (`0..=11`).
+/// - Bits `15..0` (`0x0000_FFFF`): 16-bit `flock_seed`.
+pub const HERD_META_MASK: u32 = 0xBF00_0000;
+pub const HERD_META_MAGIC: u32 = 0xB200_0000;
+pub const HERD_PAUSED_BIT: u32 = 0x4000_0000;
+
+#[inline]
+pub fn pack_herd_overlay_meta(flock_seed: u32, paused: bool, animal_code: u8) -> u32 {
+    HERD_META_MAGIC
+        | if paused { HERD_PAUSED_BIT } else { 0 }
+        | ((animal_code as u32) << 16)
+        | (flock_seed & 0x0000_FFFF)
+}
+
+#[inline]
+pub fn unpack_herd_overlay_meta(border_rgba: u32) -> Option<(u32, bool, u8)> {
+    if (border_rgba & HERD_META_MASK) == HERD_META_MAGIC {
+        let paused = (border_rgba & HERD_PAUSED_BIT) != 0;
+        let animal_code = ((border_rgba >> 16) & 0xFF) as u8;
+        let seed = border_rgba & 0x0000_FFFF;
+        Some((seed, paused, animal_code))
+    } else {
+        None
+    }
+}
+
 /// Retained scene graph managed by Kotlin's `IguanodonApplier` (`AbstractApplier<IguanodonNode>`).
 #[derive(Debug, Clone)]
 pub struct ApplierSceneGraph {
@@ -4055,6 +4099,8 @@ pub struct ApplierSceneGraph {
     pub heart_sim: iguanodon_shaders::hearts::HeartSimulationState,
     /// Retained crystalline windowpane frost fern simulation state (slow growth & sublimation).
     pub frost_sim: iguanodon_shaders::frost::FrostSimulationState,
+    /// Retained top-down 3/4 roaming herd, ground footprint track, and dust puff simulation state.
+    pub herd_sim: iguanodon_shaders::herd::HerdSimulationState,
     /// Latches `(episode_index, anchor_page_index)` for the currently active swallow flock pass so
     /// switching pages keeps the active swallows pinned to their starting page (while allowing birds
     /// that fly across `x < 0` or `x > w` to cross seamlessly onto neighboring pages!).
@@ -4094,10 +4140,29 @@ impl ApplierSceneGraph {
             snow_sim: iguanodon_shaders::snowflakes::SnowSimulationState::new(),
             heart_sim: iguanodon_shaders::hearts::HeartSimulationState::new(),
             frost_sim: iguanodon_shaders::frost::FrostSimulationState::new(),
+            herd_sim: iguanodon_shaders::herd::HerdSimulationState::new(),
             swallow_episode_anchor: None,
             image_atlas: DynamicImageAtlas::default(),
             transparent_backdrop: false,
             shader_time_sec: 0.0,
+        }
+    }
+
+    pub fn ensure_all_node_images_packed(&mut self) {
+        let missing: Vec<(u64, u32, u32, Vec<u8>)> = self
+            .nodes
+            .values()
+            .filter_map(|n| {
+                let h = n.image_hash?;
+                if self.image_atlas.entries.contains_key(&h) {
+                    return None;
+                }
+                let img = n.image.as_ref()?;
+                Some((h, img.width, img.height, img.rgba_bytes.clone()))
+            })
+            .collect();
+        for (h, w, h_px, bytes) in missing {
+            let _ = self.image_atlas.ensure_packed(h, w, h_px, &bytes);
         }
     }
 
@@ -4283,6 +4348,28 @@ impl ApplierSceneGraph {
             }
         } else if any_snow_mounted || other_atmo_mounted {
             self.frost_sim.clear();
+        }
+
+        let mut herd_screens: Vec<iguanodon_shaders::herd::HerdScreenInput> = Vec::new();
+        let mut resident_herd_seeds: Vec<u32> = Vec::new();
+        let mut any_herd_mounted = false;
+        self.collect_mounted_herd_simulation_inputs(
+            self.root_id,
+            1.0,
+            0.0,
+            root_vw,
+            root_vh,
+            &mut any_herd_mounted,
+            &mut herd_screens,
+            &mut resident_herd_seeds,
+        );
+        if any_herd_mounted {
+            if !herd_screens.is_empty() || !resident_herd_seeds.is_empty() {
+                self.herd_sim
+                    .step_screens(dt.max(0.0), &herd_screens, &resident_herd_seeds);
+            }
+        } else if any_snow_mounted || other_atmo_mounted {
+            self.herd_sim.clear();
         }
     }
 
@@ -4549,6 +4636,123 @@ impl ApplierSceneGraph {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mounted_herd_simulation_inputs(
+        &self,
+        node_id: u64,
+        inherited_alpha: f32,
+        inherited_rot_y: f32,
+        fallback_vw: f32,
+        fallback_vh: f32,
+        any_herd_mounted: &mut bool,
+        herd_screens: &mut Vec<iguanodon_shaders::herd::HerdScreenInput>,
+        resident_seeds: &mut Vec<u32>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        let eff_alpha = (inherited_alpha * node.transform.opacity).clamp(0.0, 1.0);
+        let eff_rot_y = inherited_rot_y + node.transform.rot_y_rad;
+        let front_facing =
+            eff_rot_y.abs() < 0.0005 || iguanodon_shaders::is_cube_3d_front_facing(eff_rot_y);
+        if node.shader.shader_id == ShaderMaterialId::GlobalHerd as u8 {
+            *any_herd_mounted = true;
+            let (seed, paused, _) =
+                unpack_herd_overlay_meta(node.visual.border_rgba).unwrap_or((0, false, 0));
+            if !resident_seeds.contains(&seed) {
+                resident_seeds.push(seed);
+            }
+            let active = !paused && eff_alpha > 0.05 && front_facing;
+            let params = Self::extract_herd_params_from_node(node);
+            let b = node.bounds;
+            let overlay_rect = if b.width > 10.0 && b.height > 10.0 {
+                b.to_array()
+            } else {
+                [0.0, 0.0, fallback_vw, fallback_vh]
+            };
+            if let Some(existing) = herd_screens.iter_mut().find(|s| s.flock_seed == seed) {
+                if active {
+                    existing.active = true;
+                    existing.overlay_rect = overlay_rect;
+                    existing.params = params;
+                }
+            } else {
+                herd_screens.push(iguanodon_shaders::herd::HerdScreenInput {
+                    flock_seed: seed,
+                    overlay_rect,
+                    params,
+                    active,
+                });
+            }
+        }
+        for &cid in &node.children {
+            self.collect_mounted_herd_simulation_inputs(
+                cid,
+                eff_alpha,
+                eff_rot_y,
+                fallback_vw,
+                fallback_vh,
+                any_herd_mounted,
+                herd_screens,
+                resident_seeds,
+            );
+        }
+    }
+
+    fn extract_herd_params_from_node(
+        node: &ApplierNode,
+    ) -> iguanodon_shaders::herd::HerdParams {
+        let (_, _, animal_code) =
+            unpack_herd_overlay_meta(node.visual.border_rgba).unwrap_or((0, false, 0));
+        let dust_rgb = if node.visual.bg_rgba != 0 {
+            let c = Color::from_argb(node.visual.bg_rgba);
+            [c.r, c.g, c.b]
+        } else {
+            [0.78, 0.67, 0.50]
+        };
+        let track_rgb = if node.visual.border_w >= 1.0 {
+            let rgb24 = (node.visual.border_w - 1.0).round().max(0.0) as u32;
+            [
+                ((rgb24 >> 16) & 0xFF) as f32 / 255.0,
+                ((rgb24 >> 8) & 0xFF) as f32 / 255.0,
+                (rgb24 & 0xFF) as f32 / 255.0,
+            ]
+        } else {
+            [
+                (dust_rgb[0] * 0.48).clamp(0.04, 0.90),
+                (dust_rgb[1] * 0.46).clamp(0.04, 0.90),
+                (dust_rgb[2] * 0.42).clamp(0.04, 0.90),
+            ]
+        };
+        let track_fade_speed = if node.visual.corner_radius >= 0.99 {
+            (node.visual.corner_radius - 1.0).clamp(0.05, 1.0)
+        } else {
+            0.45
+        };
+        iguanodon_shaders::herd::HerdParams {
+            animal: iguanodon_shaders::herd::HerdAnimalKind::from_code(animal_code),
+            speed: if node.shader.p0 > 0.01 {
+                node.shader.p0.clamp(0.15, 1.0)
+            } else {
+                0.50
+            },
+            viewer_distance: if node.shader.p1 > 0.01 {
+                node.shader.p1.clamp(0.10, 1.0)
+            } else {
+                0.50
+            },
+            dust_amount: node.shader.p2.clamp(0.0, 1.0),
+            critter_count_scale: if node.shader.p3 > 0.05 {
+                node.shader.p3.clamp(0.50, 1.70)
+            } else {
+                1.0
+            },
+            track_fade_speed,
+            track_rgb,
+            dust_rgb,
+        }
+    }
+
     fn find_mounted_swallows_context(
         &self,
     ) -> Option<(iguanodon_shaders::swallows::SwallowParams, i32)> {
@@ -4697,7 +4901,7 @@ impl ApplierSceneGraph {
                     }
                 }
             }
-        } else if (17..=27).contains(&node.shader.shader_id) {
+        } else if (17..=28).contains(&node.shader.shader_id) {
             *other_atmo_mounted = true;
         }
         for &cid in &node.children {
@@ -4881,6 +5085,7 @@ impl ApplierSceneGraph {
         self.monarch_flock_clocks.clear();
         self.heart_sim.clear();
         self.frost_sim.clear();
+        self.herd_sim.clear();
         self.swallow_episode_anchor = None;
         self.snow_sim.clear();
     }
@@ -5888,7 +6093,7 @@ impl ApplierSceneGraph {
             };
             border_c.a = (border_c.a * eff_alpha).clamp(0.0, 1.0);
 
-            let is_global_atmo_shader = (17..=27).contains(&node.shader.shader_id);
+            let is_global_atmo_shader = (17..=28).contains(&node.shader.shader_id);
             let border_fx = if is_global_atmo_shader {
                 BorderShaderEffect::None
             } else {
@@ -5907,6 +6112,7 @@ impl ApplierSceneGraph {
                     || node.shader.shader_id == ShaderMaterialId::GlobalSwallows as u8
                     || node.shader.shader_id == ShaderMaterialId::GlobalHearts as u8
                     || node.shader.shader_id == ShaderMaterialId::GlobalFrost as u8
+                    || node.shader.shader_id == ShaderMaterialId::GlobalHerd as u8
                 {
                     fill_c = Color::rgba(1.0, 1.0, 1.0, eff_alpha.clamp(0.0, 1.0));
                 } else if node.shader.shader_id == ShaderMaterialId::GlobalFireflies as u8 {
@@ -6084,9 +6290,9 @@ impl ApplierSceneGraph {
                     ],
                 });
             } else {
-                let mat = if node.image.is_some() {
-                    ShaderMaterialId::TexturedImage
-                } else if node.shader.shader_id == 0 {
+                let mat = if node.shader.shader_id == 0
+                    || node.shader.shader_id == ShaderMaterialId::IconAtlas as u8
+                {
                     ShaderMaterialId::StandardSdf
                 } else {
                     ShaderMaterialId::from_u32(node.shader.shader_id as u32)
@@ -6115,7 +6321,7 @@ impl ApplierSceneGraph {
                         if node.shader.p1 > 0.5 { 1.0 } else { 0.0 },
                     ]
                 } else if (17..=20).contains(&node.shader.shader_id)
-                    || (22..=27).contains(&node.shader.shader_id)
+                    || (22..=28).contains(&node.shader.shader_id)
                 {
                     let size_scale = if node.shader.p3 > 0.05 {
                         node.shader.p3.clamp(0.35, 2.20)
@@ -6446,6 +6652,24 @@ impl ApplierSceneGraph {
                             out,
                         );
                     }
+                } else if mat == ShaderMaterialId::GlobalHerd {
+                    let (flock_seed, paused, _) =
+                        unpack_herd_overlay_meta(node.visual.border_rgba).unwrap_or((0, false, 0));
+                    if paused {
+                        skip_paused_atmo = true;
+                    } else {
+                        let herd_params = Self::extract_herd_params_from_node(node);
+                        self.herd_sim.emit_herd_quads_for_seed(
+                            flock_seed,
+                            box_rect,
+                            node_clip.to_array(),
+                            &herd_params,
+                            eff_alpha,
+                            eff_rot_y,
+                            eff_rot_z,
+                            out,
+                        );
+                    }
                 }
                 let inst_border_c = if is_global_atmo_shader {
                     atmo_border_c
@@ -6494,6 +6718,7 @@ impl ApplierSceneGraph {
                         | ShaderMaterialId::GlobalSwallows
                         | ShaderMaterialId::GlobalHearts
                         | ShaderMaterialId::GlobalFrost
+                        | ShaderMaterialId::GlobalHerd
                 );
                 if !emits_own_quads && !skip_paused_atmo {
                     out.push(SdfPrimitiveInstance {
@@ -6894,6 +7119,7 @@ impl IguanodonTestHarness {
         self.applier_scene.step_animations(dt);
 
         let instances = if self.applier_scene.is_custom_app_scene() {
+            self.applier_scene.ensure_all_node_images_packed();
             self.applier_scene
                 .build_gpu_instances_with_power(
                     self.app.viewport,
@@ -6908,6 +7134,8 @@ impl IguanodonTestHarness {
         if self.applier_scene.image_atlas.dirty {
             self.gpu_icon_atlas_generation = self.gpu_icon_atlas_generation.wrapping_add(1).max(1);
             self.applier_scene.image_atlas.dirty = false;
+            self.applier_scene.image_atlas.full_reupload_needed = false;
+            self.applier_scene.image_atlas.dirty_rects.clear();
         }
 
         let count = instances.len().min(16_384);
@@ -7838,6 +8066,7 @@ impl IguanodonTestHarness {
 
         let pack_start = FrameTimer::now();
         let (gpu_instances, materialized_nodes) = if self.applier_scene.is_custom_app_scene() {
+            self.applier_scene.ensure_all_node_images_packed();
             self.applier_scene.build_gpu_instances_with_power(
                 self.app.viewport,
                 &self.app.current_theme,
@@ -7849,12 +8078,17 @@ impl IguanodonTestHarness {
         let sdf_pack_us = pack_start.elapsed_secs_f32() * 1_000_000.0;
 
         if self.applier_scene.image_atlas.dirty {
-            self.vk.update_icon_atlas_rgba8(
-                self.applier_scene.image_atlas.width,
-                self.applier_scene.image_atlas.height,
-                &self.applier_scene.image_atlas.pixels_rgba8,
+            let atlas = &mut self.applier_scene.image_atlas;
+            self.vk.queue_icon_atlas_subrects(
+                atlas.width,
+                atlas.height,
+                &atlas.pixels_rgba8,
+                &atlas.dirty_rects,
+                atlas.full_reupload_needed,
             );
-            self.applier_scene.image_atlas.dirty = false;
+            atlas.dirty = false;
+            atlas.full_reupload_needed = false;
+            atlas.dirty_rects.clear();
         }
         let clear_col = if self.applier_scene.transparent_backdrop {
             Color::TRANSPARENT
@@ -7916,6 +8150,7 @@ impl IguanodonTestHarness {
             self.applier_scene.step_animations(dt);
 
             let pack_start = FrameTimer::now();
+            self.applier_scene.ensure_all_node_images_packed();
             let (gpu_instances, materialized_nodes) = self
                 .applier_scene
                 .build_gpu_instances_with_power(
@@ -7926,12 +8161,17 @@ impl IguanodonTestHarness {
             let sdf_pack_us = pack_start.elapsed_secs_f32() * 1_000_000.0;
 
             if self.applier_scene.image_atlas.dirty {
-                self.vk.update_icon_atlas_rgba8(
-                    self.applier_scene.image_atlas.width,
-                    self.applier_scene.image_atlas.height,
-                    &self.applier_scene.image_atlas.pixels_rgba8,
+                let atlas = &mut self.applier_scene.image_atlas;
+                self.vk.queue_icon_atlas_subrects(
+                    atlas.width,
+                    atlas.height,
+                    &atlas.pixels_rgba8,
+                    &atlas.dirty_rects,
+                    atlas.full_reupload_needed,
                 );
-                self.applier_scene.image_atlas.dirty = false;
+                atlas.dirty = false;
+                atlas.full_reupload_needed = false;
+                atlas.dirty_rects.clear();
             }
             let clear_col = if self.applier_scene.transparent_backdrop {
                 Color::TRANSPARENT
@@ -8706,5 +8946,75 @@ mod tests {
         );
         let (p2_ep1_instances, _) = scene.build_gpu_instances(vp, &theme);
         assert!(!p2_ep1_instances.is_empty());
+    }
+
+    #[test]
+    fn test_dynamic_image_atlas_dirty_subrects() {
+        let mut atlas = DynamicImageAtlas::default();
+        assert_eq!(atlas.width, 2048);
+        assert_eq!(atlas.height, 2048);
+        assert!(!atlas.dirty);
+        assert!(!atlas.full_reupload_needed);
+        assert!(atlas.dirty_rects.is_empty());
+
+        let icon_a = vec![200_u8; 64 * 64 * 4];
+        let hash_a = DynamicImageAtlas::hash_rgba(64, 64, &icon_a);
+        let uv_a = atlas.ensure_packed(hash_a, 64, 64, &icon_a);
+        assert!(uv_a.is_some());
+        assert!(atlas.dirty);
+        assert!(!atlas.full_reupload_needed);
+        assert_eq!(atlas.dirty_rects, vec![[2, 2, 64, 64]]);
+
+        let icon_b = vec![120_u8; 48 * 48 * 4];
+        let hash_b = DynamicImageAtlas::hash_rgba(48, 48, &icon_b);
+        let uv_b = atlas.ensure_packed(hash_b, 48, 48, &icon_b);
+        assert!(uv_b.is_some());
+        assert!(!atlas.full_reupload_needed);
+        assert_eq!(atlas.dirty_rects, vec![[2, 2, 64, 64], [68, 2, 48, 48]]);
+
+        // Re-requesting an already-packed hash must NOT append duplicate dirty sub-rectangles
+        let _ = atlas.ensure_packed(hash_a, 64, 64, &icon_a);
+        assert_eq!(atlas.dirty_rects.len(), 2);
+
+        // Simulate frame consumption
+        atlas.dirty = false;
+        atlas.dirty_rects.clear();
+
+        // Trigger grow_atlas() on a compact 128x128 sheet and verify full_reupload_needed == true
+        let mut small_atlas = DynamicImageAtlas::new(128, 128);
+        for idx in 0..8_u8 {
+            let mut tile = vec![idx.wrapping_mul(29); 64 * 64 * 4];
+            tile[0] = idx;
+            let h = DynamicImageAtlas::hash_rgba(64, 64, &tile) ^ (idx as u64);
+            let _ = small_atlas.ensure_packed(h, 64, 64, &tile);
+        }
+        assert_eq!(small_atlas.width, 2048);
+        assert_eq!(small_atlas.height, 2048);
+        assert_eq!(small_atlas.entries.len(), 8);
+        assert!(small_atlas.dirty);
+        assert!(
+            small_atlas.full_reupload_needed,
+            "grow_atlas() must mark full_reupload_needed = true"
+        );
+
+        // Verify 260 HiDPI 112x112 app icons pack inside the default 2048x2048 atlas with ZERO full reuploads,
+        // and 310 icons seamlessly grow to 4096x4096 without clearing prior entries.
+        let mut launcher_atlas = DynamicImageAtlas::default();
+        let sample_icon = vec![200_u8; 112 * 112 * 4];
+        for idx in 0..260_u64 {
+            let h = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(idx + 1);
+            assert!(launcher_atlas.ensure_packed(h, 112, 112, &sample_icon).is_some());
+        }
+        assert_eq!(launcher_atlas.width, 2048);
+        assert!(!launcher_atlas.full_reupload_needed);
+        assert_eq!(launcher_atlas.entries.len(), 260);
+
+        for idx in 260..310_u64 {
+            let h = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(idx + 1);
+            assert!(launcher_atlas.ensure_packed(h, 112, 112, &sample_icon).is_some());
+        }
+        assert_eq!(launcher_atlas.width, 4096);
+        assert!(launcher_atlas.full_reupload_needed);
+        assert_eq!(launcher_atlas.entries.len(), 310);
     }
 }

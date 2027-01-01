@@ -879,6 +879,7 @@ enum class IguanodonShaderMaterialId(val id: Int, val displayName: String) {
     GlobalSwallows(25, "Global Swallows"),
     GlobalHearts(26, "Global Hearts"),
     GlobalFrost(27, "Global Frost"),
+    GlobalHerd(28, "Global Herd"),
 }
 
 fun Modifier.frostedGlass(
@@ -1578,6 +1579,77 @@ fun Modifier.globalFrostShader(
         shaderP1 = growthRate.coerceIn(0.10f, 1.0f),
         shaderP2 = meltRate.coerceIn(0.0f, 1.0f),
         shaderP3 = sizeScale.coerceIn(0.50f, 1.70f),
+    )
+}
+
+internal fun packHerdOverlayMetadata(
+    flockSeed: Int,
+    paused: Boolean,
+    animalCode: Int,
+): Int {
+    val magic = 0xB200_0000.toInt()
+    val pauseBit = if (paused) 0x4000_0000 else 0
+    val animalBits = (animalCode.coerceIn(0, 255) and 0xFF) shl 16
+    return magic or pauseBit or animalBits or (flockSeed.coerceAtLeast(0) and 0x0000_FFFF)
+}
+
+/**
+ * Full-screen **Global Herd Movement** overlay (`ShaderMaterialId::GlobalHerd = 28`):
+ * renders a top-down 3/4 roaming herd of animals (`animalCode` in `0..11`, default `0` = Triceratops)
+ * along cohesive looping curves, leaving faint species-specific tracks that fade at `trackFadeSpeed`
+ * and kicking up billowing dust (`dustAmount`) tinted with `trackColor` and `dustColor`.
+ */
+fun Modifier.globalHerdShader(
+    speed: Float = 0.50f,
+    viewerDistance: Float = 0.50f,
+    dustAmount: Float = 0.50f,
+    critterCountScale: Float = 1.00f,
+    animalCode: Int = 0,
+    trackFadeSpeed: Float = 0.45f,
+    trackColor: Color = Color(0xFF5C4730),
+    dustColor: Color = Color(0xFFC7AB80),
+): Modifier = globalHerdShader(
+    speed = speed,
+    viewerDistance = viewerDistance,
+    dustAmount = dustAmount,
+    critterCountScale = critterCountScale,
+    animalCode = animalCode,
+    trackFadeSpeed = trackFadeSpeed,
+    trackColor = trackColor,
+    dustColor = dustColor,
+    flockSeed = 0,
+    paused = false,
+)
+
+/**
+ * Per-screen **Herd Movement** overlay (`ShaderMaterialId::GlobalHerd = 28`):
+ * pins an independent roaming herd, background track trail, and dust cloud state (`flockSeed`,
+ * e.g. `pageIndex + 1`) underneath Home Screen icons so the herd and its tracks turn in 3D with
+ * their page, pause off-screen, and lazy-evict `>= 2` screens away.
+ */
+fun Modifier.globalHerdShader(
+    speed: Float = 0.50f,
+    viewerDistance: Float = 0.50f,
+    dustAmount: Float = 0.50f,
+    critterCountScale: Float = 1.00f,
+    animalCode: Int = 0,
+    trackFadeSpeed: Float = 0.45f,
+    trackColor: Color = Color(0xFF5C4730),
+    dustColor: Color = Color(0xFFC7AB80),
+    flockSeed: Int,
+    paused: Boolean = false,
+): Modifier {
+    val trackRgb24 = trackColor.copy(alpha = 1.0f).toArgb() and 0x00FF_FFFF
+    return copyWith(
+        bgRgba = dustColor.copy(alpha = 1.0f).toArgb(),
+        borderRgba = packHerdOverlayMetadata(flockSeed, paused, animalCode),
+        borderW = trackRgb24.toFloat() + 1.0f,
+        cornerRadiusDp = trackFadeSpeed.coerceIn(0.05f, 1.0f) + 1.0f,
+        shaderId = IguanodonShaderMaterialId.GlobalHerd.id.toByte(),
+        shaderP0 = speed.coerceIn(0.15f, 1.0f),
+        shaderP1 = viewerDistance.coerceIn(0.10f, 1.0f),
+        shaderP2 = dustAmount.coerceIn(0.0f, 1.0f),
+        shaderP3 = critterCountScale.coerceIn(0.50f, 1.70f),
     )
 }
 

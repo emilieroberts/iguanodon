@@ -66,6 +66,7 @@ object FfiOpcodes {
     const val CLEAR_TREE: Byte = 0x1A
     const val SET_NODE_TRANSFORM: Byte = 0x1B
     const val SET_NODE_TRANSFORM_2: Byte = 0x1C
+    const val SET_PIPELINE_CACHE_DIR: Byte = 0x1D
 }
 
 /**
@@ -489,6 +490,11 @@ class ByteBufferCommandEncoder {
         if (hasRotZ) {
             writeFloatLe(rotZRad)
         }
+    }
+
+    fun encodeSetPipelineCacheDir(path: String) {
+        buffer.add(FfiOpcodes.SET_PIPELINE_CACHE_DIR)
+        writeUtf8(path)
     }
 
     fun isEmpty(): Boolean = buffer.isEmpty()

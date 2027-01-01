@@ -235,21 +235,29 @@ pub struct RasterizedGlyph {
     pub coverage: Vec<u8>,
 }
 
+pub const GLYPH_HIDPI_SCALES: [f32; 4] = [1.0, 1.44, 1.80, 2.39];
+
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphQuadPlacement {
     pub rect: [f32; 4],
     pub uv_rect: [f32; 4],
+    /// `[ascii_code, is_headline (0.0 or 1.0), logical_pen_x, logical_pen_y]` for physical-pixel HiDPI snapping.
+    pub meta: [f32; 4],
 }
 
 pub struct CachedFontSet {
     pub font_path: String,
     pub body_18px: Vec<Option<RasterizedGlyph>>,
     pub title_22px: Vec<Option<RasterizedGlyph>>,
+    pub body_tiers: [Vec<Option<RasterizedGlyph>>; 4],
+    pub title_tiers: [Vec<Option<RasterizedGlyph>>; 4],
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub atlas_rgba8: Vec<u8>,
     pub body_uvs: [[f32; 4]; 128],
     pub title_uvs: [[f32; 4]; 128],
+    pub body_tier_uvs: [[[f32; 4]; 128]; 4],
+    pub title_tier_uvs: [[[f32; 4]; 128]; 4],
 }
 
 const EMBEDDED_TTF: &[u8] = include_bytes!("../../../assets/fonts/Roboto-Regular.ttf");
@@ -260,36 +268,46 @@ impl CachedFontSet {
         CACHE.get_or_init(|| {
             for &path in ROBOTO_FONT_PATHS {
                 if let Ok(bytes) = fs::read(path) {
-                    if let Some((body_18px, title_22px)) = Self::load_from_ttf(&bytes) {
-                        return Self::pack_gpu_atlas(path.to_string(), body_18px, title_22px);
+                    if let Some((body_tiers, title_tiers)) = Self::load_tiers_from_ttf(&bytes) {
+                        return Self::pack_gpu_atlas(path.to_string(), body_tiers, title_tiers);
                     }
                 }
             }
-            if let Some((body_18px, title_22px)) = Self::load_from_ttf(EMBEDDED_TTF) {
+            if let Some((body_tiers, title_tiers)) = Self::load_tiers_from_ttf(EMBEDDED_TTF) {
                 return Self::pack_gpu_atlas(
                     "Embedded Roboto/NotoSans TTF".to_string(),
-                    body_18px,
-                    title_22px,
+                    body_tiers,
+                    title_tiers,
                 );
             }
             Self::pack_gpu_atlas(
                 "Built-in Scaled Sans Fallback".to_string(),
-                vec![None; 128],
-                vec![None; 128],
+                [
+                    vec![None; 128],
+                    vec![None; 128],
+                    vec![None; 128],
+                    vec![None; 128],
+                ],
+                [
+                    vec![None; 128],
+                    vec![None; 128],
+                    vec![None; 128],
+                    vec![None; 128],
+                ],
             )
         })
     }
 
     fn pack_gpu_atlas(
         font_path: String,
-        body_18px: Vec<Option<RasterizedGlyph>>,
-        title_22px: Vec<Option<RasterizedGlyph>>,
+        body_tiers: [Vec<Option<RasterizedGlyph>>; 4],
+        title_tiers: [Vec<Option<RasterizedGlyph>>; 4],
     ) -> Self {
-        let atlas_width = 512_u32;
-        let atlas_height = 512_u32;
+        let atlas_width = 1024_u32;
+        let atlas_height = 1024_u32;
         let mut atlas_rgba8 = vec![0_u8; (atlas_width * atlas_height * 4) as usize];
-        let mut body_uvs = [[0.0_f32; 4]; 128];
-        let mut title_uvs = [[0.0_f32; 4]; 128];
+        let mut body_tier_uvs = [[[0.0_f32; 4]; 128]; 4];
+        let mut title_tier_uvs = [[[0.0_f32; 4]; 128]; 4];
 
         let mut pen_x = 2_u32;
         let mut pen_y = 2_u32;
@@ -326,27 +344,98 @@ impl CachedFontSet {
             [u0, v0, u1, v1]
         };
 
-        for (code, slot) in body_18px.iter().enumerate().take(128) {
-            if let Some(g) = slot {
-                body_uvs[code] = pack_one(g);
+        for tier in 0..4 {
+            for (code, slot) in body_tiers[tier].iter().enumerate().take(128) {
+                if let Some(g) = slot {
+                    body_tier_uvs[tier][code] = pack_one(g);
+                }
+            }
+            for (code, slot) in title_tiers[tier].iter().enumerate().take(128) {
+                if let Some(g) = slot {
+                    title_tier_uvs[tier][code] = pack_one(g);
+                }
             }
         }
-        for (code, slot) in title_22px.iter().enumerate().take(128) {
-            if let Some(g) = slot {
-                title_uvs[code] = pack_one(g);
-            }
-        }
+
+        let body_18px = body_tiers[0].clone();
+        let title_22px = title_tiers[0].clone();
+        let body_uvs = body_tier_uvs[0];
+        let title_uvs = title_tier_uvs[0];
 
         Self {
             font_path,
             body_18px,
             title_22px,
+            body_tiers,
+            title_tiers,
             atlas_width,
             atlas_height,
             atlas_rgba8,
             body_uvs,
             title_uvs,
+            body_tier_uvs,
+            title_tier_uvs,
         }
+    }
+
+    /// Selects the closest vector-rasterized HiDPI glyph tier for physical framebuffer scale
+    /// `(scale_x, scale_y)` and snaps the glyph quad to exact integer physical pixels so stems
+    /// never suffer bilinear upscaling blur.
+    #[inline]
+    pub fn resolve_hidpi_glyph_quad(
+        &self,
+        code: usize,
+        is_headline: bool,
+        pen_x_logical: f32,
+        pen_y_logical: f32,
+        scale_x: f32,
+        scale_y: f32,
+    ) -> Option<([f32; 4], [f32; 4])> {
+        if code >= 128 {
+            return None;
+        }
+        let px_scale = scale_x.min(scale_y).max(1.0);
+        let mut tier_idx = 0_usize;
+        let mut best_diff = (px_scale - GLYPH_HIDPI_SCALES[0]).abs();
+        for (idx, &s) in GLYPH_HIDPI_SCALES.iter().enumerate().skip(1) {
+            let diff = (px_scale - s).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                tier_idx = idx;
+            }
+        }
+        let glyph = if is_headline {
+            self.title_tiers[tier_idx].get(code)?.as_ref()?
+        } else {
+            self.body_tiers[tier_idx].get(code)?.as_ref()?
+        };
+        let uv = if is_headline {
+            self.title_tier_uvs[tier_idx][code]
+        } else {
+            self.body_tier_uvs[tier_idx][code]
+        };
+        if glyph.width == 0 || glyph.height == 0 || uv[2] <= uv[0] || uv[3] <= uv[1] {
+            return None;
+        }
+        let tier_s = GLYPH_HIDPI_SCALES[tier_idx];
+        let sx = scale_x.max(1.0);
+        let sy = scale_y.max(1.0);
+        let rx = sx / tier_s;
+        let ry = sy / tier_s;
+        let phys_x0 = (pen_x_logical * sx + (glyph.bearing_x as f32) * rx).round();
+        let phys_y0 = (pen_y_logical * sy + (glyph.bearing_y as f32) * ry).round();
+        let (phys_w, phys_h) = if (rx - 1.0).abs() <= 0.09 && (ry - 1.0).abs() <= 0.09 {
+            (glyph.width as f32, glyph.height as f32)
+        } else {
+            (
+                ((glyph.width as f32) * rx).round().max(1.0),
+                ((glyph.height as f32) * ry).round().max(1.0),
+            )
+        };
+        Some((
+            [phys_x0 / sx, phys_y0 / sy, phys_w / sx, phys_h / sy],
+            uv,
+        ))
     }
 
     /// Computes screen-space glyph quad rectangles and GPU atlas UVs for `text` so the
@@ -372,6 +461,7 @@ impl CachedFontSet {
         let mut pen_x = pos.x.round() as i32;
         let pen_y = pos.y.round() as i32;
         let clip_x1 = (clip.x + clip.width).ceil() as i32;
+        let headline_flag = if is_headline { 1.0 } else { 0.0 };
 
         for ch in text.chars() {
             let code = (ch as usize).min(127);
@@ -387,6 +477,7 @@ impl CachedFontSet {
                         out.push(GlyphQuadPlacement {
                             rect: [gx0, gy0, glyph.width as f32, glyph.height as f32],
                             uv_rect: uv,
+                            meta: [code as f32, headline_flag, pen_x as f32, pen_y as f32],
                         });
                     }
                 }
@@ -397,22 +488,29 @@ impl CachedFontSet {
         }
     }
 
-    fn load_from_ttf(
+    fn load_tiers_from_ttf(
         data: &[u8],
-    ) -> Option<(Vec<Option<RasterizedGlyph>>, Vec<Option<RasterizedGlyph>>)> {
+    ) -> Option<([Vec<Option<RasterizedGlyph>>; 4], [Vec<Option<RasterizedGlyph>>; 4])> {
         let font = TtfParser::parse(data)?;
-        let mut body_18 = Vec::with_capacity(128);
-        let mut title_22 = Vec::with_capacity(128);
-        for code in 0..128_u16 {
-            if (32..=126).contains(&code) {
-                body_18.push(font.rasterize_ascii(code, 16.5));
-                title_22.push(font.rasterize_ascii(code, 20.5));
-            } else {
-                body_18.push(None);
-                title_22.push(None);
+        let build_tier = |scale_mul: f32| -> (Vec<Option<RasterizedGlyph>>, Vec<Option<RasterizedGlyph>>) {
+            let mut body = Vec::with_capacity(128);
+            let mut title = Vec::with_capacity(128);
+            for code in 0..128_u16 {
+                if (32..=126).contains(&code) {
+                    body.push(font.rasterize_ascii(code, 16.5 * scale_mul));
+                    title.push(font.rasterize_ascii(code, 20.5 * scale_mul));
+                } else {
+                    body.push(None);
+                    title.push(None);
+                }
             }
-        }
-        Some((body_18, title_22))
+            (body, title)
+        };
+        let (b0, t0) = build_tier(GLYPH_HIDPI_SCALES[0]);
+        let (b1, t1) = build_tier(GLYPH_HIDPI_SCALES[1]);
+        let (b2, t2) = build_tier(GLYPH_HIDPI_SCALES[2]);
+        let (b3, t3) = build_tier(GLYPH_HIDPI_SCALES[3]);
+        Some(([b0, b1, b2, b3], [t0, t1, t2, t3]))
     }
 }
 
@@ -645,8 +743,8 @@ impl<'a> TtfParser<'a> {
         let bx1 = x_max.ceil() as i32;
         let by0 = (-y_max).floor() as i32;
         let by1 = (-y_min).ceil() as i32;
-        let gw = (bx1 - bx0 + 1).clamp(1, 64) as u32;
-        let gh = (by1 - by0 + 1).clamp(1, 64) as u32;
+        let gw = (bx1 - bx0 + 1).clamp(1, 128) as u32;
+        let gh = (by1 - by0 + 1).clamp(1, 128) as u32;
 
         // Flatten quadratic Bezier contours into line segments in bitmap coordinates
         let mut segments: Vec<(Point, Point)> = Vec::new();
@@ -879,6 +977,27 @@ mod tests {
             .expect("Expected TrueType glyph 'A' to rasterize");
         assert!(glyph_a.width >= 8 && glyph_a.height >= 10);
         assert!(glyph_a.coverage.iter().any(|&c| c > 128));
+
+        // Verify all 4 HiDPI vector tiers packed into the 1024x1024 atlas and snap to exact integer physical pixels
+        assert_eq!(font.atlas_width, 1024);
+        assert_eq!(font.atlas_height, 1024);
+        let hi_a = font.body_tiers[3][b'A' as usize]
+            .as_ref()
+            .expect("Expected 2.39x HiDPI glyph 'A'");
+        assert!(hi_a.height >= 26);
+        assert!(font.body_tier_uvs[3][b'W' as usize][2] > font.body_tier_uvs[3][b'W' as usize][0]);
+        assert!(font.title_tier_uvs[3][b'~' as usize][2] > font.title_tier_uvs[3][b'~' as usize][0]);
+
+        // Pixel Fold Native 2208x1840 (logical 894x746 -> scale ~2.469) must snap 1:1 to integer physical pixels!
+        let (snapped_rect, snapped_uv) = font
+            .resolve_hidpi_glyph_quad(b'H' as usize, false, 101.0, 44.0, 2208.0 / 894.0, 1840.0 / 746.0)
+            .expect("HiDPI snapped quad");
+        let sx = 2208.0 / 894.0;
+        let sy = 1840.0 / 746.0;
+        assert!(((snapped_rect[0] * sx) - (snapped_rect[0] * sx).round()).abs() < 1e-3);
+        assert!(((snapped_rect[1] * sy) - (snapped_rect[1] * sy).round()).abs() < 1e-3);
+        assert!(((snapped_rect[2] * sx) - (snapped_rect[2] * sx).round()).abs() < 1e-3);
+        assert_eq!(snapped_uv, font.body_tier_uvs[3][b'H' as usize]);
     }
 
     #[test]

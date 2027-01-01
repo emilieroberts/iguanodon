@@ -75,6 +75,7 @@ class IguanodonVulkanSurfaceView(
     ambientFps: Int = 10,
     interactiveFps: Int = 120,
     translucentSurface: Boolean = false,
+    renderResolutionScale: Float = 1.0f,
     private val content: @Composable () -> Unit,
 ) : FrameLayout(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
 
@@ -95,6 +96,9 @@ class IguanodonVulkanSurfaceView(
     private var needsImmediateFrame = true
     private var appliedSurfaceW = 0
     private var appliedSurfaceH = 0
+    private var targetRenderW = 0
+    private var targetRenderH = 0
+    private var currentResolutionScale: Float = renderResolutionScale.coerceIn(0.35f, 1.0f)
     private var appliedHolderFormat = if (translucentSurface) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE
     private var attachedSurface: android.view.Surface? = null
     private var attachedSurfaceW = 0
@@ -230,6 +234,31 @@ class IguanodonVulkanSurfaceView(
 
     private var currentAmbientFps: Int = ambientFps.coerceIn(0, 120)
     private var currentInteractiveFps: Int = interactiveFps.coerceIn(15, 120)
+    private var appliedSurfaceFrameRate: Float = -1f
+
+    private fun updateSurfaceFrameRateVote(desiredHz: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val surface = attachedSurface ?: backingSurfaceView.holder.surface
+        if (surface == null || !surface.isValid) return
+        val safeHz = desiredHz.coerceIn(0f, 120f)
+        if (kotlin.math.abs(appliedSurfaceFrameRate - safeHz) < 0.1f) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    safeHz,
+                    android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else {
+                surface.setFrameRate(
+                    safeHz,
+                    android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                )
+            }
+            appliedSurfaceFrameRate = safeHz
+        } catch (_: Throwable) {
+        }
+    }
 
     private val ambientIntervalNanos: Long
         get() = if (currentAmbientFps <= 0) Long.MAX_VALUE else (1_000_000_000L / currentAmbientFps.toLong())
@@ -249,6 +278,7 @@ class IguanodonVulkanSurfaceView(
         interactiveUntilNanos = maxOf(interactiveUntilNanos, monoNanos() + durationMs * 1_000_000L)
         needsImmediateFrame = true
         if (!powerSuspended) {
+            updateSurfaceFrameRateVote(currentInteractiveFps.toFloat())
             post { scheduleNextFrameIfNeeded() }
         }
     }
@@ -267,6 +297,9 @@ class IguanodonVulkanSurfaceView(
         val clamped = fps.coerceIn(0, 120)
         if (currentAmbientFps != clamped) {
             currentAmbientFps = clamped
+            if (!isTouchDown && monoNanos() >= interactiveUntilNanos) {
+                updateSurfaceFrameRateVote(clamped.toFloat())
+            }
             if (clamped > 0) {
                 requestRenderFrame()
             }
@@ -274,7 +307,33 @@ class IguanodonVulkanSurfaceView(
     }
 
     fun setInteractiveFps(fps: Int) {
-        currentInteractiveFps = fps.coerceIn(15, 120)
+        val clamped = fps.coerceIn(15, 120)
+        if (currentInteractiveFps != clamped) {
+            currentInteractiveFps = clamped
+            if (isTouchDown || monoNanos() < interactiveUntilNanos) {
+                updateSurfaceFrameRateVote(clamped.toFloat())
+            }
+        }
+    }
+
+    /**
+     * Adjusts the physical Vulkan swapchain framebuffer resolution as a fraction of the host View's
+     * natural physical pixel dimensions (`1.0f` = Native 1:1 physical pixels; `0.75f` = 75%; `0.50f` = 50%),
+     * while keeping logical `dp` layout coordinates (`session.viewportWidth x session.viewportHeight`)
+     * completely unchanged!
+     */
+    fun setRenderResolutionScale(scale: Float) {
+        val clamped = scale.coerceIn(0.35f, 1.0f)
+        if (kotlin.math.abs(currentResolutionScale - clamped) > 0.005f) {
+            currentResolutionScale = clamped
+            if (width > 0 && height > 0) {
+                updateViewportAndBuffers(width, height)
+                if (running) {
+                    attachSurfaceIfNeeded(attachedSurface ?: backingSurfaceView.holder.surface)
+                }
+            }
+            boostInteractive(300L)
+        }
     }
 
     /**
@@ -309,6 +368,7 @@ class IguanodonVulkanSurfaceView(
             removeCallbacks(longPressRunnable)
             frameCallbackPosted = false
             Choreographer.getInstance().removeFrameCallback(this)
+            updateSurfaceFrameRateVote(0f)
             session.onPointerCancel()
             session.waitGpuIdle()
         } else {
@@ -374,6 +434,10 @@ class IguanodonVulkanSurfaceView(
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
+        runCatching { context.cacheDir?.absolutePath }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { session.setPipelineCacheDir(it) }
         if (interactiveFps >= 60) {
             session.setPowerMode(IguanodonPowerMode.Performance)
             session.setFrameRateLimit(IguanodonFrameRateLimit.Fps120)
@@ -480,6 +544,23 @@ class IguanodonVulkanSurfaceView(
         return w to h
     }
 
+    private fun computeRenderBufferSize(
+        rawWidthPx: Int,
+        rawHeightPx: Int,
+        logicalW: Int,
+        logicalH: Int,
+    ): Pair<Int, Int> {
+        val scale = currentResolutionScale.coerceIn(0.35f, 1.0f).toDouble()
+        if (scale >= 0.995) {
+            return rawWidthPx.coerceIn(logicalW, 3840) to rawHeightPx.coerceIn(logicalH, 3840)
+        }
+        val rw = (kotlin.math.round(rawWidthPx.toDouble() * scale).toInt() and -2)
+            .coerceIn(logicalW, 3840)
+        val rh = (kotlin.math.round(rawHeightPx.toDouble() * scale).toInt() and -2)
+            .coerceIn(logicalH, 3840)
+        return rw to rh
+    }
+
     private fun updateViewportAndBuffers(rawWidthPx: Int, rawHeightPx: Int): Boolean {
         if (rawWidthPx <= 0 || rawHeightPx <= 0) return false
         val (logicalW, logicalH) = computeLogicalViewport(rawWidthPx, rawHeightPx)
@@ -488,10 +569,20 @@ class IguanodonVulkanSurfaceView(
             session.resize(logicalW, logicalH)
             boostInteractive(300L)
         }
-        if (appliedSurfaceW != logicalW || appliedSurfaceH != logicalH) {
-            appliedSurfaceW = logicalW
-            appliedSurfaceH = logicalH
-            backingSurfaceView.holder.setFixedSize(logicalW, logicalH)
+        val (renderW, renderH) = computeRenderBufferSize(rawWidthPx, rawHeightPx, logicalW, logicalH)
+        targetRenderW = renderW
+        targetRenderH = renderH
+        val isNativeSize = (renderW == rawWidthPx && renderH == rawHeightPx)
+        if (isNativeSize) {
+            if (appliedSurfaceW != 0 || appliedSurfaceH != 0) {
+                appliedSurfaceW = 0
+                appliedSurfaceH = 0
+                backingSurfaceView.holder.setSizeFromLayout()
+            }
+        } else if (appliedSurfaceW != renderW || appliedSurfaceH != renderH) {
+            appliedSurfaceW = renderW
+            appliedSurfaceH = renderH
+            backingSurfaceView.holder.setFixedSize(renderW, renderH)
         }
         applyScaledSafeInsets()
         return changed
@@ -527,8 +618,8 @@ class IguanodonVulkanSurfaceView(
 
     private fun attachSurfaceIfNeeded(surface: android.view.Surface?) {
         if (surface == null || !surface.isValid) return
-        val w = session.viewportWidth
-        val h = session.viewportHeight
+        val w = targetRenderW.takeIf { it > 0 } ?: session.viewportWidth
+        val h = targetRenderH.takeIf { it > 0 } ?: session.viewportHeight
         if (surface === attachedSurface &&
             w == attachedSurfaceW &&
             h == attachedSurfaceH &&
@@ -537,7 +628,15 @@ class IguanodonVulkanSurfaceView(
         ) {
             return
         }
-        session.attachAndroidSurface(surface, w, h)
+        session.attachAndroidSurface(
+            surface = surface,
+            width = w,
+            height = h,
+            updateLogicalViewport = false,
+        )
+        if (attachedSurface !== surface) {
+            appliedSurfaceFrameRate = -1f
+        }
         attachedSurface = surface
         attachedSurfaceW = w
         attachedSurfaceH = h
@@ -590,6 +689,7 @@ class IguanodonVulkanSurfaceView(
         attachedSurface = null
         attachedSurfaceW = 0
         attachedSurfaceH = 0
+        appliedSurfaceFrameRate = -1f
         session.attachAndroidSurface(null, 0, 0)
     }
 
@@ -599,9 +699,13 @@ class IguanodonVulkanSurfaceView(
         val nowMono = monoNanos()
         val isInteractiveNow = isTouchDown || nowMono < interactiveUntilNanos
         if (!isInteractiveNow && !needsImmediateFrame && currentAmbientFps <= 0) {
-            // Strict Zero-FPS static idle mode: park completely until next touch or snapshot mutation!
+            // Strict Zero-FPS static idle mode: drop LTPO frame-rate vote to 0Hz and park completely!
+            updateSurfaceFrameRateVote(0f)
             return
         }
+        updateSurfaceFrameRateVote(
+            if (isInteractiveNow) currentInteractiveFps.toFloat() else currentAmbientFps.toFloat(),
+        )
         val elapsedNanos = frameTimeNanos - lastFrameNanos
         val adaptiveInterval = if (isInteractiveNow) {
             interactiveIntervalNanos
@@ -609,8 +713,9 @@ class IguanodonVulkanSurfaceView(
             ambientIntervalNanos
         }
         val minIntervalNanos = maxOf(adaptiveInterval, session.targetFrameIntervalNanos)
-        // Subtract a 1.5ms vsync jitter tolerance so 60Hz/90Hz/120Hz Choreographer ticks don't skip an extra cycle
-        if (!needsImmediateFrame && minIntervalNanos in 1L until Long.MAX_VALUE && elapsedNanos in 1L until (minIntervalNanos - 1_500_000L)) {
+        // Subtract a 2.8ms vsync/ARR phase-jitter tolerance (under half an 8.33ms 120Hz sub-tick) so
+        // 60Hz/90Hz/120Hz Choreographer ticks on Android 15-17 ARR displays never skip an extra cycle.
+        if (!needsImmediateFrame && minIntervalNanos in 1L until Long.MAX_VALUE && elapsedNanos in 1L until (minIntervalNanos - 2_800_000L)) {
             scheduleNextFrameIfNeeded()
             return
         }
@@ -620,6 +725,9 @@ class IguanodonVulkanSurfaceView(
 
         if (width > 0 && height > 0) {
             updateViewportAndBuffers(width, height)
+            if (attachedSurface != null) {
+                attachSurfaceIfNeeded(attachedSurface)
+            }
         }
 
         compositionHost.doFrame(frameTimeNanos)
@@ -648,6 +756,8 @@ class IguanodonVulkanSurfaceView(
 
         if (isTouchDown || monoNanos() < interactiveUntilNanos || needsImmediateFrame || currentAmbientFps > 0) {
             scheduleNextFrameIfNeeded()
+        } else {
+            updateSurfaceFrameRateVote(0f)
         }
     }
 

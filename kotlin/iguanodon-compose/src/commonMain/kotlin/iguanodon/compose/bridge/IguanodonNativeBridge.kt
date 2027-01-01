@@ -311,6 +311,12 @@ class IguanodonSession(
         flushPendingCommands()
     }
 
+    fun setPipelineCacheDir(path: String) {
+        if (path.isBlank()) return
+        encoder.encodeSetPipelineCacheDir(path)
+        flushPendingCommands()
+    }
+
     fun waitGpuIdle() {
         if (nativeHandle != 0L) {
             IguanodonNativeBridge.waitIdle(nativeHandle)
@@ -570,14 +576,19 @@ class IguanodonSession(
     var hasVulkanSwapchain: Boolean = false
         private set
 
-    fun attachAndroidSurface(surface: Any?, width: Int, height: Int): Boolean {
+    fun attachAndroidSurface(
+        surface: Any?,
+        width: Int,
+        height: Int,
+        updateLogicalViewport: Boolean = true,
+    ): Boolean {
         if (nativeHandle == 0L) {
             hasVulkanSwapchain = false
             return false
         }
         val clampedW = width.coerceIn(0, 3840)
         val clampedH = height.coerceIn(0, 3840)
-        if (surface != null && clampedW >= 240 && clampedH >= 240) {
+        if (updateLogicalViewport && surface != null && clampedW >= 240 && clampedH >= 240) {
             viewportWidth = clampedW
             viewportHeight = clampedH
         }

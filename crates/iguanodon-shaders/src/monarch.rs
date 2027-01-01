@@ -678,6 +678,8 @@ struct Pose {
     roll: f32,
     pitch: f32,
     side: bool,
+    /// `0.0..=1.0` continuous 3D wing-fold & profile-settle blend when `!side`.
+    fold: f32,
     sweep: f32,
     z: f32,
     alpha: f32,
@@ -690,7 +692,8 @@ struct Pose {
     wing_unfurl: f32,
     /// `0.0..=1.0` = butterfly & legs visibility relative to the cocoon (`0.0` = cocoon only).
     bfly_alpha: f32,
-    legs: bool,
+    /// `0.0..=1.0` = leg extension reaching from thorax toward `anchor`.
+    legs: f32,
     anchor: V2,
     shadow: f32,
     shadow_off: V2,
@@ -711,6 +714,7 @@ impl Pose {
             roll: 0.0,
             pitch: 0.22,
             side: false,
+            fold: 0.0,
             sweep: 0.0,
             z: 0.5,
             alpha: 1.0,
@@ -719,7 +723,7 @@ impl Pose {
             chrys_stage: 0.0,
             wing_unfurl: 1.0,
             bfly_alpha: 1.0,
-            legs: false,
+            legs: 0.0,
             anchor: V2(0.0, 0.0),
             shadow: 0.0,
             shadow_off: V2(0.0, 0.0),
@@ -761,22 +765,28 @@ fn project_wing_25d(
     alpha: f32,
     roll: f32,
     pitch: f32,
-    sweep_extra: f32,
+    fold: f32,
+    wing_sweep: f32,
     is_fore: bool,
 ) -> WingProj25D {
+    let flex_k = MON_FLEX * (1.0 - fold);
+    let anat_k = MON_ANAT * (1.0 - fold);
     let phi_root = elev - s * roll;
     let (s_r, c_r) = phi_root.sin_cos();
-    let sp_mag = (c_r * c_r + 0.085 * 0.085).sqrt();
+    let edge_floor = 0.085 * (1.0 - fold);
+    let sp_mag = (c_r * c_r + edge_floor * edge_floor).sqrt().max(1e-4);
     let under = c_r < 0.0;
     let dir_x = if under { -s } else { s };
     let dir_sign = if under { -1.0 } else { 1.0 };
-    let dx = (q.0 - s * MON_X_HINGE * roll.cos()) * dir_x;
-    if dx < -0.24 {
+    let hinge_x = MON_X_HINGE * (s * roll.cos() + fold * roll.sin());
+    let dx = (q.0 - hinge_x) * dir_x;
+    let sweep_pad = 0.90 * wing_sweep.abs().clamp(0.0, 1.57).sin();
+    if dx < -0.24 - sweep_pad {
         return WingProj25D::default();
     }
 
     // Surface-normal 3D span arch (exact quadratic inverse)
-    let bend_tip = MON_FLEX * (-0.30 * omega + 0.22 * alpha + 0.05);
+    let bend_tip = flex_k * (-0.30 * omega + 0.22 * alpha + 0.05);
     let kappa = (-dir_sign * bend_tip * s_r).max(-0.37 * sp_mag);
     let dx_pos = dx.max(0.0);
     let disc = (sp_mag * sp_mag + 4.0 * kappa * dx_pos).max(1e-6);
@@ -797,25 +807,27 @@ fn project_wing_25d(
     let u_el_25 = u_el * u_el_15;
     let sail = 4.0 * c_norm * (1.0 - c_norm) * u_el_15;
 
-    let w_perp = MON_FLEX
+    let w_perp = flex_k
         * (-0.34 * omega * u_el * u_el
             + 0.24 * alpha * u_el_25
             + 0.065 * u_el * (1.0 - 0.58 * u_el)
             - 0.27 * (omega - 0.45 * alpha) * u_el * chord_lag
             - 0.16 * omega * sail);
-    let z_total = -s * MON_X_HINGE * roll.sin() + u0 * s_r + w_perp * c_r;
+    let z_hinge = -s * MON_X_HINGE * roll.sin() * (1.0 - fold);
+    let z_total = z_hinge + u0 * s_r + w_perp * c_r;
     let persp = 1.0 / (1.0 + 0.135 * z_total.clamp(-0.65, 0.95));
-    let slope = MON_FLEX * (-0.68 * omega * u_el + 0.60 * alpha * u_el_15 - 0.27 * omega * chord_lag);
+    let slope = flex_k * (-0.68 * omega * u_el + 0.60 * alpha * u_el_15 - 0.27 * omega * chord_lag);
 
     let rip_arg = 3.5 * u_el + 4.4 * chord_lag;
     let (rip_sin, rip_cos) = rip_arg.sin_cos();
-    let ripple = 0.028 * u_el_15 * chord_lag * (-alpha * rip_cos - omega * rip_sin);
+    let ripple =
+        (1.0 - fold) * 0.028 * u_el_15 * chord_lag * (-alpha * rip_cos - omega * rip_sin);
     let u_arc = u0 * persp * (1.0 + 0.11 * (slope * slope).min(1.8))
-        + MON_FLEX * (-0.092 * omega + 0.060 * alpha) * sail
+        + flex_k * (-0.092 * omega + 0.060 * alpha) * sail
         + ripple;
 
     let u_cl = u0.min(1.0);
-    let dy_cant = MON_FLEX
+    let dy_cant = flex_k
         * ((0.135 * omega - 0.095 * alpha) * (0.40 * u_el * u_el + 0.85 * u_el_25)
             - 0.052 * (omega + 0.45 * alpha) * 4.0 * u_cl * (1.0 - u_cl)
             + 0.056 * (omega - 0.45 * alpha) * u_el * chord_lag);
@@ -824,21 +836,23 @@ fn project_wing_25d(
     let wy = ((q.1 - z_total * sp_p) / cp_safe) * persp - dy_cant;
     let mut w = V2(wx, wy);
 
-    if !is_fore {
-        w = PIVOT.add(rot(w.sub(PIVOT), sweep_extra));
+    if wing_sweep.abs() > 1e-5 {
+        w = PIVOT.add(rot(w.sub(PIVOT), wing_sweep));
     }
 
     // Anatomical monarch silhouette curve (forewing arched costa + S-curved termen, hindwing arch)
-    if is_fore {
-        let un = ((w.0 - 0.05) / 0.96).clamp(0.0, 1.0);
-        w.1 -= 0.070 * MON_ANAT * 4.0 * un * (1.0 - un) * (1.16 - 0.32 * un);
-        let tm = ((0.05 - w.1) / 0.48).clamp(0.0, 1.0);
-        let bell = 4.0 * tm * (1.0 - tm);
-        let s_curve = bell * (0.5 - tm) * 4.0;
-        w.0 -= MON_ANAT * (0.045 * bell + 0.026 * s_curve) * smoothstep(0.26, 0.68, un);
-    } else {
-        let hun = ((w.0 - 0.04) / 0.66).clamp(0.0, 1.0);
-        w.1 -= 0.038 * MON_ANAT * 4.0 * hun * (1.0 - hun);
+    if anat_k > 1e-4 {
+        if is_fore {
+            let un = ((w.0 - 0.05) / 0.96).clamp(0.0, 1.0);
+            w.1 -= 0.070 * anat_k * 4.0 * un * (1.0 - un) * (1.16 - 0.32 * un);
+            let tm = ((0.05 - w.1) / 0.48).clamp(0.0, 1.0);
+            let bell = 4.0 * tm * (1.0 - tm);
+            let s_curve = bell * (0.5 - tm) * 4.0;
+            w.0 -= anat_k * (0.045 * bell + 0.026 * s_curve) * smoothstep(0.26, 0.68, un);
+        } else {
+            let hun = ((w.0 - 0.04) / 0.66).clamp(0.0, 1.0);
+            w.1 -= 0.038 * anat_k * 4.0 * hun * (1.0 - hun);
+        }
     }
 
     WingProj25D {
@@ -862,18 +876,20 @@ fn shade_wing_3d(
     omega: f32,
     alpha: f32,
     pitch: f32,
+    fold: f32,
     ao_ov: f32,
     key_l: V3,
 ) -> V3 {
+    let flex_k = MON_FLEX * (1.0 - fold);
     let u_el = proj.u0.min(1.28);
     let u_el_15 = u_el * u_el.sqrt();
     let d_phi =
-        (-(0.52 * omega * u_el - 0.36 * alpha * u_el_15) + 0.34 * omega * proj.chord_lag) * MON_FLEX;
+        (-(0.52 * omega * u_el - 0.36 * alpha * u_el_15) + 0.34 * omega * proj.chord_lag) * flex_k;
     let (sp_p, cp) = pitch.sin_cos();
     let (s_phi, c_phi) = (proj.phi_root + d_phi).sin_cos();
     let n_dorsal = V3(
         -s * s_phi,
-        ((-0.26 * omega + 0.18 * alpha) * u_el - 0.22 * omega * proj.chord_lag) * MON_FLEX * cp
+        ((-0.26 * omega + 0.18 * alpha) * u_el - 0.22 * omega * proj.chord_lag) * flex_k * cp
             + c_phi * sp_p,
         c_phi * cp,
     )
@@ -882,9 +898,10 @@ fn shade_wing_3d(
 
     let ao_root = 1.0
         - 0.20
+            * (1.0 - fold)
             * elev.clamp(0.0, 1.35)
             * (1.0 - smoothstep(0.02, 0.22, proj.w.0 - MON_X_HINGE));
-    let ao = ao_root * ao_ov;
+    let ao = ao_root * mix(ao_ov, 1.0, fold);
 
     let ndl = n.dot(key_l);
     let diff = 0.62 + 0.34 * ndl.max(0.0) + 0.08 * (-ndl).max(0.0);
@@ -913,7 +930,8 @@ fn eval_wing_side_25d(
     aa: f32,
     hind_omega: f32,
     hind_alpha: f32,
-    sweep_extra: f32,
+    fore_sweep: f32,
+    hind_sweep: f32,
     key_l: V3,
 ) -> (V4, f32, f32) {
     let pf = project_wing_25d(
@@ -924,7 +942,8 @@ fn eval_wing_side_25d(
         p.fore_alpha,
         p.roll,
         p.pitch,
-        0.0,
+        p.fold,
+        fore_sweep,
         true,
     );
     let ph = project_wing_25d(
@@ -935,14 +954,20 @@ fn eval_wing_side_25d(
         hind_alpha,
         p.roll,
         p.pitch,
-        sweep_extra,
+        p.fold,
+        hind_sweep,
         false,
     );
 
+    let hinge_x = MON_X_HINGE * (s * p.roll.cos() + p.fold * p.roll.sin());
+    let pad_f = 0.90 * fore_sweep.abs().clamp(0.0, 1.57).sin();
+    let pad_h = 0.90 * hind_sweep.abs().clamp(0.0, 1.57).sin();
+    let flat_lit_blend = smoothstep(0.72, 1.0, p.fold);
+
     let mut df = 1.0_f32;
     let mut aw_f = aa;
-    if pf.hit && pf.u0 <= 1.28 && (q.0 - s * MON_X_HINGE * p.roll.cos()) * (if pf.under { -s } else { s }) >= -0.05 {
-        aw_f = aa * V2(0.72 / pf.sp_mag, 0.70).len();
+    if pf.hit && pf.u0 <= 1.28 && (q.0 - hinge_x) * (if pf.under { -s } else { s }) >= -0.05 - pad_f {
+        aw_f = aa * mix(V2(0.72 / pf.sp_mag, 0.70).len(), 1.0, p.fold);
         df = fore_sd(pf.w, v);
     }
 
@@ -951,14 +976,14 @@ fn eval_wing_side_25d(
     let mut wx_out = MON_X_HINGE;
     let mut ah = 0.0_f32;
 
-    if ph.hit && ph.u0 <= 1.28 && (q.0 - s * MON_X_HINGE * p.roll.cos()) * (if ph.under { -s } else { s }) >= -0.05 {
-        let aw_h = aa * V2(0.72 / ph.sp_mag, 0.70).len();
+    if ph.hit && ph.u0 <= 1.28 && (q.0 - hinge_x) * (if ph.under { -s } else { s }) >= -0.05 - pad_h {
+        let aw_h = aa * mix(V2(0.72 / ph.sp_mag, 0.70).len(), 1.0, p.fold);
         let dh = hind_sd(ph.w, v);
         if dh < aw_h {
             ah = 1.0 - smoothstep(-aw_h, aw_h, dh);
             let base_c = hind_color(ph.w, v, ph.under, dh, aw_h, p.seed);
             let ao_ov = mix(0.82, 1.0, smoothstep(-0.02, 0.08, df));
-            let lit = shade_wing_3d(
+            let lit3d = shade_wing_3d(
                 base_c,
                 &ph,
                 s,
@@ -966,9 +991,11 @@ fn eval_wing_side_25d(
                 hind_omega,
                 hind_alpha,
                 p.pitch,
+                p.fold,
                 ao_ov,
                 key_l,
             );
+            let lit = lit3d.mix(base_c.mul(p.light), flat_lit_blend);
             c_side = over(c_side, lit, ah);
             z_out = ph.z_total;
             wx_out = ph.w.0;
@@ -978,7 +1005,7 @@ fn eval_wing_side_25d(
     if df < aw_f {
         let af = 1.0 - smoothstep(-aw_f, aw_f, df);
         let base_c = fore_color(pf.w, v, pf.under, df, aw_f, p.seed);
-        let lit = shade_wing_3d(
+        let lit3d = shade_wing_3d(
             base_c,
             &pf,
             s,
@@ -986,9 +1013,11 @@ fn eval_wing_side_25d(
             p.fore_omega,
             p.fore_alpha,
             p.pitch,
+            p.fold,
             1.0,
             key_l,
         );
+        let lit = lit3d.mix(base_c.mul(p.light), flat_lit_blend);
         c_side = over(c_side, lit, af);
         if ah > 0.0 {
             z_out = mix(z_out, pf.z_total, af);
@@ -1023,7 +1052,9 @@ fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32, anchor_q: V2) -> f32 {
     } else {
         let hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
         let hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
-        let sweep_extra = MON_FLEX * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+        let sweep_extra = MON_FLEX * (1.0 - p.fold) * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+        let fore_sweep = mix(0.0, p.sweep - 0.06, p.fold);
+        let hind_sweep = mix(sweep_extra, p.sweep - 0.30, p.fold);
         let mut dw = 1e3_f32;
         for s in [-1.0_f32, 1.0] {
             let pf = project_wing_25d(
@@ -1034,7 +1065,8 @@ fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32, anchor_q: V2) -> f32 {
                 p.fore_alpha,
                 p.roll,
                 p.pitch,
-                0.0,
+                p.fold,
+                fore_sweep,
                 true,
             );
             if pf.hit {
@@ -1048,7 +1080,8 @@ fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32, anchor_q: V2) -> f32 {
                 hind_alpha,
                 p.roll,
                 p.pitch,
-                sweep_extra,
+                p.fold,
+                hind_sweep,
                 false,
             );
             if ph.hit {
@@ -1056,7 +1089,7 @@ fn silhouette(q: V2, p: &Pose, v: &Var, blur: f32, anchor_q: V2) -> f32 {
             }
         }
         let qb = V2(
-            q.0 + 0.012 * p.roll.sin(),
+            q.0 + 0.012 * p.roll.sin() * (1.0 - p.fold),
             q.1 / (p.pitch * 0.65).cos().max(0.5),
         );
         (dw, qb)
@@ -1102,16 +1135,22 @@ fn shade_body_and_antennae(qb: V2, p: &Pose, b: f32, aa: f32) -> V4 {
         c_body = over(c_body, bc, 1.0 - smoothstep(-aa, aa, d_body));
     }
 
-    let a_base = V2(0.018, 0.21 * b);
     let d_ant = if p.side {
+        let a_base = V2(0.018, 0.21 * b);
         let t1 = V2(0.17, 0.64 * b);
         let t2 = V2(0.08, 0.66 * b);
         (seg(qb, a_base, t1).min(seg(qb, a_base, t2)) - 0.0085)
             .min(qb.sub(t1).len().min(qb.sub(t2).len()) - 0.020)
     } else {
-        let qa = V2(qb.0.abs(), qb.1);
-        let tip = V2(0.17, 0.62 * b);
-        (seg(qa, a_base, tip) - 0.0085).min(qa.sub(tip).len() - 0.020)
+        let fold_s = (p.fold * p.roll.sin()).clamp(-1.0, 1.0);
+        let pos_f = fold_s.max(0.0);
+        let neg_f = (-fold_s).max(0.0);
+        let base_r = V2(0.018 * (1.0 - 2.0 * neg_f), 0.21 * b);
+        let tip_r = V2(0.17 - 0.25 * neg_f, (0.62 + 0.02 * pos_f + 0.04 * neg_f) * b);
+        let base_l = V2(-0.018 * (1.0 - 2.0 * pos_f), 0.21 * b);
+        let tip_l = V2(-0.17 + 0.25 * pos_f, (0.62 + 0.02 * neg_f + 0.04 * pos_f) * b);
+        (seg(qb, base_r, tip_r).min(seg(qb, base_l, tip_l)) - 0.0085)
+            .min(qb.sub(tip_r).len().min(qb.sub(tip_l).len()) - 0.020)
     };
     if d_ant < aa {
         c_body = over(c_body, BLACK, 1.0 - smoothstep(-aa, aa, d_ant));
@@ -1197,27 +1236,31 @@ fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
     }
 
     let mut bfly_acc = V4::default();
-    if p.legs {
+    let leg_ext = p.legs.clamp(0.0, 1.0);
+    if leg_ext > 0.015 {
+        let belly_s = if !p.side && p.roll < 0.0 { -1.0 } else { 1.0 };
         let hips = [
-            V2(-0.05, 0.09 * b),
-            V2(-0.06, 0.03 * b),
-            V2(-0.05, -0.03 * b),
+            V2(-0.05 * belly_s, 0.09 * b),
+            V2(-0.06 * belly_s, 0.03 * b),
+            V2(-0.05 * belly_s, -0.03 * b),
         ];
         let grip = if g_chrys > 0.005 {
-            anchor_q.add(V2(0.07, -0.60 * g_chrys))
+            anchor_q.add(V2(0.07 * belly_s, -0.60 * g_chrys))
         } else {
             anchor_q
         };
         let mut dl = 1e3_f32;
         for (i, hip) in hips.iter().enumerate() {
             let fi = i as f32 - 1.0;
-            let foot = grip.add(V2(0.0, fi * 0.07));
-            let knee = hip.mix(foot, 0.5).add(V2(-0.06, 0.03 * fi));
+            let target_foot = grip.add(V2(0.0, fi * 0.07));
+            let foot = hip.mix(target_foot, leg_ext);
+            let knee = hip.mix(foot, 0.5).add(V2(-0.06 * belly_s, 0.03 * fi).mul(leg_ext));
             dl = dl.min(seg(q, *hip, knee).min(seg(q, knee, foot)));
         }
         let lw = 0.010;
         if dl < lw + aa {
-            bfly_acc = over(bfly_acc, BLACK, 1.0 - smoothstep(lw - aa, lw + aa, dl));
+            let leg_a = (1.0 - smoothstep(lw - aa, lw + aa, dl)) * smoothstep(0.015, 0.20, leg_ext);
+            bfly_acc = over(bfly_acc, BLACK, leg_a);
         }
     }
 
@@ -1263,16 +1306,18 @@ fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
         return out;
     }
 
-    // Top-view 2.5D aeroelastic wing evaluation in back-to-front roll order
+    // Top-view & continuous 3D wing-folding evaluation in back-to-front roll order
     let neg_sh = SHADOW_DIR.neg();
     let key_l = V3(neg_sh.dot(p.dorsal), neg_sh.dot(p.head), 1.25).norm();
     let hind_omega = 0.871 * p.fore_omega - 0.491 * p.fore_alpha;
     let hind_alpha = 0.491 * p.fore_omega + 0.871 * p.fore_alpha;
-    let sweep_extra = MON_FLEX * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+    let sweep_extra = MON_FLEX * (1.0 - p.fold) * (0.062 * p.fore_omega - 0.032 * p.fore_alpha);
+    let fore_sweep = mix(0.0, p.sweep - 0.06, p.fold);
+    let hind_sweep = mix(sweep_extra, p.sweep - 0.30, p.fold);
 
     let far_sgn = if p.roll >= 0.0 { 1.0 } else { -1.0 };
     let near_sgn = -far_sgn;
-    let (c_far, _, _) = eval_wing_side_25d(
+    let (c_far_raw, _, _) = eval_wing_side_25d(
         q,
         far_sgn,
         p,
@@ -1280,8 +1325,16 @@ fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
         aa,
         hind_omega,
         hind_alpha,
-        sweep_extra,
+        fore_sweep,
+        hind_sweep,
         key_l,
+    );
+    let far_vis = 1.0 - smoothstep(0.86, 0.98, p.fold);
+    let c_far = V4(
+        c_far_raw.0 * far_vis,
+        c_far_raw.1 * far_vis,
+        c_far_raw.2 * far_vis,
+        c_far_raw.3 * far_vis,
     );
     let (c_near, z_near, wx_near) = eval_wing_side_25d(
         q,
@@ -1291,21 +1344,24 @@ fn shade(q: V2, p: &Pose, v: &Var, aa: f32, anchor_q: V2) -> V4 {
         aa,
         hind_omega,
         hind_alpha,
-        sweep_extra,
+        fore_sweep,
+        hind_sweep,
         key_l,
     );
 
     let qb = V2(
-        q.0 + 0.012 * p.roll.sin(),
+        q.0 + 0.012 * p.roll.sin() * (1.0 - p.fold),
         q.1 / (p.pitch * 0.65).cos().max(0.5),
     );
     let c_body = shade_body_and_antennae(qb, p, b, aa);
-    let over_body =
-        smoothstep(0.22, 0.44, z_near) * smoothstep(0.04, 0.16, wx_near - MON_X_HINGE);
+    let over_body = smoothstep(0.22, 0.44, z_near)
+        * smoothstep(0.04, 0.16, wx_near - MON_X_HINGE)
+        * (1.0 - p.fold);
     let body_over_wings = premul_over(c_body, premul_over(c_near, c_far));
     let near_over_body = premul_over(c_near, premul_over(c_body, c_far));
     let top_comp = body_over_wings.mix(near_over_body, over_body);
-    premul_over(top_comp, acc)
+    let full_comp = premul_over(top_comp, bfly_acc);
+    premul_over(full_comp, acc)
 }
 
 fn edge_point(pick: f32, along: f32, cum: [f32; 4], vp: V2, m: f32) -> V2 {
@@ -1323,9 +1379,10 @@ fn edge_point(pick: f32, along: f32, cum: [f32; 4], vp: V2, m: f32) -> V2 {
 
 #[derive(Clone, Copy)]
 struct Path {
-    a: V2,
-    c: V2,
-    b: V2,
+    p0: V2,
+    p1: V2,
+    p2: V2,
+    p3: V2,
     perp: V2,
     amp: f32,
     k: f32,
@@ -1333,13 +1390,27 @@ struct Path {
 }
 
 impl Path {
+    fn from_quad(a: V2, c: V2, b: V2, perp: V2, amp: f32, k: f32, ph: f32) -> Self {
+        Self {
+            p0: a,
+            p1: a.mix(c, 2.0 / 3.0),
+            p2: b.mix(c, 2.0 / 3.0),
+            p3: b,
+            perp,
+            amp,
+            k,
+            ph,
+        }
+    }
+
     fn at(&self, s: f32) -> V2 {
         let is = 1.0 - s;
         let p = self
-            .a
-            .mul(is * is)
-            .add(self.c.mul(2.0 * is * s))
-            .add(self.b.mul(s * s));
+            .p0
+            .mul(is * is * is)
+            .add(self.p1.mul(3.0 * is * is * s))
+            .add(self.p2.mul(3.0 * is * s * s))
+            .add(self.p3.mul(s * s * s));
         let env = (PI * s).sin();
         p.add(
             self.perp
@@ -1522,12 +1593,41 @@ fn slot_poses(
         let ab = b.sub(a);
         let len = ab.len();
         let perp = V2(-ab.1, ab.0).mul(1.0 / len.max(1.0));
+        let c = a.mix(b, 0.5).add(perp.mul((h - 0.5) * 0.50 * len));
+        Path::from_quad(a, c, b, perp, 0.07 * len, wav_k, ph)
+    };
+
+    let make_landing_path = |a: V2, b: V2, lead_off: V2, h: f32, ph: f32| -> Path {
+        let ab = b.sub(a);
+        let len = ab.len();
+        let perp = V2(-ab.1, ab.0).mul(1.0 / len.max(1.0));
+        let p2 = b.add(lead_off);
+        let p1 = a.mix(p2, 0.45).add(perp.mul((h - 0.5) * 0.45 * len));
         Path {
-            a,
-            c: a.mix(b, 0.5).add(perp.mul((h - 0.5) * 0.50 * len)),
-            b,
+            p0: a,
+            p1,
+            p2,
+            p3: b,
             perp,
-            amp: 0.07 * len,
+            amp: 0.06 * len,
+            k: wav_k,
+            ph,
+        }
+    };
+
+    let make_takeoff_path = |a: V2, b: V2, launch_off: V2, h: f32, ph: f32| -> Path {
+        let ab = b.sub(a);
+        let len = ab.len();
+        let perp = V2(-ab.1, ab.0).mul(1.0 / len.max(1.0));
+        let p1 = a.add(launch_off);
+        let p2 = p1.mix(b, 0.55).add(perp.mul((h - 0.5) * 0.45 * len));
+        Path {
+            p0: a,
+            p1,
+            p2,
+            p3: b,
+            perp,
+            amp: 0.06 * len,
             k: wav_k,
             ph,
         }
@@ -1542,17 +1642,10 @@ fn slot_poses(
         let ab = exitp.sub(entry);
         let len_ab = ab.len();
         let perp = V2(-ab.1, ab.0).mul(1.0 / len_ab.max(1.0));
-        let path = Path {
-            a: entry,
-            c: entry
-                .mix(exitp, 0.5)
-                .add(perp.mul((hash01(key, 29) - 0.5) * 0.55 * len_ab)),
-            b: exitp,
-            perp,
-            amp: 0.07 * len_ab,
-            k: wav_k,
-            ph: wav_ph,
-        };
+        let c = entry
+            .mix(exitp, 0.5)
+            .add(perp.mul((hash01(key, 29) - 0.5) * 0.55 * len_ab));
+        let path = Path::from_quad(entry, c, exitp, perp, 0.07 * len_ab, wav_k, wav_ph);
         let fl = flap(t, key);
         p0.z = z_cyc;
         p0.scale = s_entry;
@@ -1615,7 +1708,7 @@ fn slot_poses(
         //   0.08..0.25: closed chrysalis sways & matures (orange/dark wing hint becomes visible)
         //   0.25..0.44: bottom splits open & butterfly slides downward out of the cocoon, unfurling wings
         //   0.44..0.78: butterfly hangs beneath the open cocoon husk drying its wings
-        //   0.78..1.00: butterfly detaches & flies off while empty open cocoon lingers and fades out!
+        //   0.78..1.00: butterfly unfolds its wings, releases the cocoon rim & flies off while empty husk fades out!
         let t_eclose = mix(0.66, 0.86, hash01(key, 13));
         if f >= t_eclose {
             return ([p0, p1], 0);
@@ -1657,49 +1750,65 @@ fn slot_poses(
             p0.chrys_stage = mature + open_t;
             p0.wing_unfurl = unfurl;
             p0.bfly_alpha = bfly_vis;
-            p0.legs = slide_t > 0.34;
+            p0.legs = smoothstep(0.30, 0.48, slide_t);
             p0.shadow = mix(0.16, 0.30, bfly_vis) * smoothstep(0.0, 0.08, u_ec);
             p0.shadow_off = SHADOW_DIR.mul(0.10 * s_land);
             p0.alpha = smoothstep(0.00, 0.04, u_ec);
             return ([p0, p1], 1);
         }
 
-        // Stage 4 (0.78..1.00): butterfly takes off along `path_out` while the empty open cocoon
-        // husk remains hanging from the icon and gently fades out!
-        let t_fly_frac = 0.22 * t_eclose;
+        // Stage 4 (0.78..1.00): butterfly continuously unfolds its wings from hanging posture,
+        // releases the cocoon rim, banks level into top view, and flies off along `path_out`!
+        let t_fly_sec = (0.22 * t_eclose * per).max(1.4);
         let u_out = ((u_ec - 0.78) / 0.22).clamp(0.0, 1.0);
-        let s = u_out * u_out;
-        let path_out = make_path(
-            anchor.add(V2(0.10 * m_side, 0.90).mul(s_land)),
+        let u_man_out = (0.90 / t_fly_sec).clamp(0.16, 0.42);
+        let m_open = smoothstep(0.0, u_man_out, u_out);
+        let u_travel = ((u_out - 0.14 * u_man_out) / (1.0 - 0.14 * u_man_out).max(0.2)).clamp(0.0, 1.0);
+        let s = u_travel * u_travel;
+
+        let hang_base = anchor.add(V2(0.10 * m_side, 0.90).mul(s_land));
+        let path_out = make_takeoff_path(
+            hang_base,
             exitp,
+            V2(0.95 * m_side * s_land, 0.42 * s_land),
             hash01(key, 30),
             wav_ph + 1.7,
         );
-        let xf_out = (0.40 / (t_fly_frac * per).max(0.5)).clamp(0.04, 0.45);
         let fl = flap(t, key);
-        let lift = smoothstep(0.0, 0.20, u_out);
+        let fold = 1.0 - smoothstep(0.0, 0.80, m_open);
+        let fold_h = 1.0 - smoothstep(0.04, 0.84, m_open);
+        let lift = smoothstep(0.20, 1.0, m_open);
+        let roll_sign = m_side;
+
         p0.z = mix(z_land, z_out, s);
         p0.scale = mix(s_land, s_exit, s);
-        let roll = apply_flight_frame(&mut p0, &path_out, s, s.max(0.005), &fl, t, key, lift);
-        p0.fore_elev = fl.fore_elev;
-        p0.hind_elev = fl.hind_elev;
-        p0.fore_omega = fl.fore_omega;
-        p0.fore_alpha = fl.fore_alpha;
-        p0.roll = roll * lift;
-        p0.pitch = fl.pitch;
+        let fl_roll = apply_flight_frame(&mut p0, &path_out, s, s.max(0.005), &fl, t, key, lift);
+        p0.pos = full_hang_pos.mix(p0.pos, smoothstep(0.08, 0.65, m_open));
+        let start_head = rot(V2(0.0, -1.0), sway);
+        let hd_ang = lerp_angle(angle_of(start_head), angle_of(p0.head), smoothstep(0.14, 0.94, m_open));
+        p0.set_top_frame(dir_from_angle(hd_ang));
+
+        let launch_fore = mix(-0.24, fl.fore_elev, smoothstep(0.35, 1.0, m_open));
+        let launch_hind = mix(-0.20, fl.hind_elev, smoothstep(0.35, 1.0, m_open));
+        p0.fore_elev = mix(launch_fore, PI * 0.5, fold);
+        p0.hind_elev = mix(launch_hind, PI * 0.5, fold_h);
+        p0.fore_omega = fl.fore_omega * (1.0 - fold);
+        p0.fore_alpha = fl.fore_alpha * (1.0 - fold);
+        let roll_closed_w = 1.0 - smoothstep(0.12, 0.92, m_open);
+        p0.roll = mix(fl_roll * lift, roll_sign * (PI * 0.5), roll_closed_w);
+        p0.pitch = fl.pitch * (1.0 - fold);
+        p0.fold = fold;
+        p0.sweep = base_sweep * (1.0 - smoothstep(0.0, 0.72, m_open));
+        p0.anchor = anchor.add(rot(V2(0.07 * m_side, 0.60).mul(s_land), sway));
+        p0.legs = 1.0 - smoothstep(0.10, 0.52, m_open);
         p0.set_flight_shadow();
         p0.shadow = mix(0.30, p0.shadow, lift);
         p0.shadow_off = SHADOW_DIR.mul(0.10 * s_land).mix(p0.shadow_off, lift);
-        p0.alpha = if u_out < xf_out {
-            smoothstep(0.0, xf_out, u_out)
-        } else {
-            1.0
-        };
+        p0.alpha = 1.0;
 
-        // Empty open cocoon husk (+ cross-fading hanging butterfly during the initial `xf_out` detach)
+        // Empty open cocoon husk lingering on the icon and gently fading out (no second ghost butterfly!)
         let husk_alpha = 1.0 - smoothstep(0.32, 0.90, u_out);
         if husk_alpha > 0.004 {
-            let bfly_remain = 1.0 - smoothstep(0.0, xf_out, u_out);
             p1.scale = s_land;
             p1.z = z_land;
             p1.side = true;
@@ -1711,9 +1820,9 @@ fn slot_poses(
             p1.chrys = 1.0;
             p1.chrys_stage = 2.0;
             p1.wing_unfurl = 1.0;
-            p1.bfly_alpha = bfly_remain;
-            p1.legs = bfly_remain > 0.25;
-            p1.shadow = mix(0.12, 0.30, bfly_remain);
+            p1.bfly_alpha = 0.0;
+            p1.legs = 0.0;
+            p1.shadow = 0.12;
             p1.shadow_off = SHADOW_DIR.mul(0.10 * s_land);
             p1.alpha = husk_alpha;
             return ([p0, p1], 2);
@@ -1747,64 +1856,122 @@ fn slot_poses(
             perch.anchor.add(V2(0.0, 0.25 * s_land))
         }
     };
+    let sway = if style == 4 {
+        0.07 * (t * 1.15 + along * TAU).sin() + 0.025 * (t * 2.7 + along * 3.0).sin()
+    } else {
+        0.0
+    };
     perch.pos = q_pos;
     if style == 3 {
         perch.head = V2(m_side, 0.0);
         perch.dorsal = V2(0.0, -1.0);
         perch.sweep = 0.36 + 0.16 * (hash01(key, 20) - 0.5);
-        perch.legs = true;
+        perch.legs = 1.0;
     } else if style == 4 {
-        let sway = 0.07 * (t * 1.15 + along * TAU).sin() + 0.025 * (t * 2.7 + along * 3.0).sin();
         perch.pos = perch.anchor.add(rot(q_pos.sub(perch.anchor), sway));
         perch.head = rot(V2(0.0, -1.0), sway);
         perch.dorsal = rot(V2(m_side, 0.0), sway);
         perch.sweep = 1.32 + 0.10 * (hash01(key, 20) - 0.5);
-        perch.legs = true;
+        perch.legs = 1.0;
     }
 
-    let path_in = make_path(entry, q_pos, hash01(key, 29), wav_ph);
-    let path_out = make_path(q_pos, exitp, hash01(key, 30), wav_ph + 1.7);
+    let path_in = match style {
+        3 => make_landing_path(
+            entry,
+            q_pos,
+            V2(-1.25 * m_side * s_land, -0.95 * s_land),
+            hash01(key, 29),
+            wav_ph,
+        ),
+        4 => make_landing_path(
+            entry,
+            q_pos,
+            V2(-0.45 * m_side * s_land, 1.40 * s_land),
+            hash01(key, 29),
+            wav_ph,
+        ),
+        _ => make_path(entry, q_pos, hash01(key, 29), wav_ph),
+    };
+    let path_out = match style {
+        3 => make_takeoff_path(
+            q_pos,
+            exitp,
+            V2(1.15 * m_side * s_land, -0.95 * s_land),
+            hash01(key, 30),
+            wav_ph + 1.7,
+        ),
+        4 => make_takeoff_path(
+            q_pos,
+            exitp,
+            V2(0.95 * m_side * s_land, 0.42 * s_land),
+            hash01(key, 30),
+            wav_ph + 1.7,
+        ),
+        _ => make_path(q_pos, exitp, hash01(key, 30), wav_ph + 1.7),
+    };
     let land_ang = angle_of(path_in.dir(1.0));
     let take_ang = angle_of(path_out.dir(0.0));
-    let xf_in = (0.40 / (t_in * per).max(0.5)).clamp(0.02, 0.5);
-    let xf_out = (0.40 / (t_out * per).max(0.5)).clamp(0.02, 0.5);
     let side_perch = perch.side;
 
     if f < t_in {
         let u = f / t_in;
         let s = 1.0 - (1.0 - u) * (1.0 - u);
         let fl = flap(t, key);
-        let settle = smoothstep(0.80, 1.0, u);
+        if side_perch {
+            // Continuous 3D landing maneuver: approach flare -> turn & roll into profile -> fold wings & reach legs!
+            let u_man = (1.05 / (t_in * per).max(1.6)).clamp(0.14, 0.38);
+            let m = smoothstep(1.0 - u_man, 1.0, u);
+            let flight_w = 1.0 - m;
+            let roll_sign = if style == 3 { -m_side } else { m_side };
+
+            p0.z = mix(z_cyc, z_land, s);
+            p0.scale = mix(s_entry, s_land, s);
+            let fl_roll = apply_flight_frame(&mut p0, &path_in, s, s.min(0.995), &fl, t, key, flight_w);
+            p0.pos = p0.pos.mix(perch.pos, smoothstep(0.45, 1.0, m));
+
+            let hd_ang = lerp_angle(angle_of(p0.head), angle_of(perch.head), smoothstep(0.05, 0.92, m));
+            p0.set_top_frame(dir_from_angle(hd_ang));
+
+            let fold = smoothstep(0.20, 0.98, m);
+            let fold_h = smoothstep(0.25, 1.0, m);
+            let flare_w = smoothstep(0.0, 0.35, m);
+            p0.fore_elev = mix(mix(fl.fore_elev, 0.95, flare_w), PI * 0.5, fold);
+            p0.hind_elev = mix(mix(fl.hind_elev, 0.90, flare_w), PI * 0.5, fold_h);
+            p0.fore_omega = fl.fore_omega * (1.0 - fold);
+            p0.fore_alpha = fl.fore_alpha * (1.0 - fold);
+            p0.roll = mix(fl_roll * flight_w, roll_sign * (PI * 0.5), smoothstep(0.16, 0.98, m));
+            p0.pitch = fl.pitch * (1.0 - fold);
+            p0.fold = fold;
+            p0.sweep = perch.sweep * smoothstep(0.28, 1.0, m);
+            p0.anchor = perch.anchor;
+            p0.legs = smoothstep(0.36, 0.92, m);
+            p0.set_flight_shadow();
+            p0.shadow = mix(p0.shadow, perch.shadow, m);
+            p0.shadow_off = p0.shadow_off.mix(perch.shadow_off, m);
+            return ([p0, p1], 1);
+        }
+
+        let settle = smoothstep(0.78, 1.0, u);
         let flight_w = 1.0 - settle;
         p0.z = mix(z_cyc, z_land, s);
         p0.scale = mix(s_entry, s_land, s);
         let roll = apply_flight_frame(&mut p0, &path_in, s, s.min(0.995), &fl, t, key, flight_w);
         let (b_fore, b_hind) = bask(t, key);
-        if side_perch {
-            p0.fore_elev = fl.fore_elev;
-            p0.hind_elev = fl.hind_elev;
-            p0.fore_omega = fl.fore_omega;
-            p0.fore_alpha = fl.fore_alpha;
-            p0.roll = roll * flight_w;
-            p0.pitch = fl.pitch;
+        let (touch_fore, touch_hind) = if style == 2 {
+            // Brief upward V-fold braking flare on icon touchdown before opening flat to bask
+            (1.12, 1.06)
         } else {
-            p0.fore_elev = mix(fl.fore_elev, b_fore, settle);
-            p0.hind_elev = mix(fl.hind_elev, b_hind, settle);
-            p0.fore_omega = fl.fore_omega * flight_w;
-            p0.fore_alpha = fl.fore_alpha * flight_w;
-            p0.roll = roll * flight_w;
-            p0.pitch = mix(fl.pitch, 0.22, settle);
-        }
+            (b_fore, b_hind)
+        };
+        p0.fore_elev = mix(fl.fore_elev, touch_fore, settle);
+        p0.hind_elev = mix(fl.hind_elev, touch_hind, settle);
+        p0.fore_omega = fl.fore_omega * flight_w;
+        p0.fore_alpha = fl.fore_alpha * flight_w;
+        p0.roll = roll * flight_w;
+        p0.pitch = mix(fl.pitch, 0.22, settle);
         p0.set_flight_shadow();
         p0.shadow = mix(p0.shadow, perch.shadow, settle);
         p0.shadow_off = p0.shadow_off.mix(perch.shadow_off, settle);
-        if side_perch && u > 1.0 - xf_in {
-            let w = smoothstep(1.0 - xf_in, 1.0, u);
-            p0.alpha = 1.0 - w;
-            p1 = perch;
-            p1.alpha = w;
-            return ([p0, p1], 2);
-        }
         return ([p0, p1], 1);
     }
 
@@ -1816,7 +1983,16 @@ fn slot_poses(
             let mut a = lerp_angle(land_ang, rest, smoothstep(0.0, 0.18, u));
             a = lerp_angle(a, take_ang, smoothstep(0.86, 1.0, u));
             p0.set_top_frame(dir_from_angle(a));
-            let (b_fore, b_hind) = bask(t, key);
+            let (mut b_fore, mut b_hind) = bask(t, key);
+            if style == 2 {
+                let perch_sec = (t_perch * per).max(1.2);
+                let u_open = (0.48 / perch_sec).clamp(0.04, 0.22);
+                let u_coil = (0.38 / perch_sec).clamp(0.04, 0.18);
+                let open_w = smoothstep(0.0, u_open, u);
+                let coil_w = smoothstep(1.0 - u_coil, 1.0, u);
+                b_fore = mix(mix(1.12, b_fore, open_w), 1.08, coil_w);
+                b_hind = mix(mix(1.06, b_hind, open_w), 1.02, coil_w);
+            }
             p0.fore_elev = b_fore;
             p0.hind_elev = b_hind;
             p0.fore_omega = 0.0;
@@ -1828,38 +2004,60 @@ fn slot_poses(
     }
 
     let u = (f - t_in - t_perch) / t_out;
-    let s = u * u;
     let fl = flap(t, key);
-    let lift = smoothstep(0.0, 0.20, u);
+    if side_perch {
+        // Continuous 3D take-off maneuver: unfold & sweep wings open -> release legs -> roll level & climb!
+        let u_man_out = (0.90 / (t_out * per).max(1.4)).clamp(0.14, 0.40);
+        let m_open = smoothstep(0.0, u_man_out, u);
+        let u_travel = ((u - 0.14 * u_man_out) / (1.0 - 0.14 * u_man_out).max(0.2)).clamp(0.0, 1.0);
+        let s = u_travel * u_travel;
+        let fold = 1.0 - smoothstep(0.0, 0.80, m_open);
+        let fold_h = 1.0 - smoothstep(0.04, 0.84, m_open);
+        let lift = smoothstep(0.20, 1.0, m_open);
+        let roll_sign = if style == 3 { -m_side } else { m_side };
+
+        p0.z = mix(z_land, z_out, s);
+        p0.scale = mix(s_land, s_exit, s);
+        let fl_roll = apply_flight_frame(&mut p0, &path_out, s, s.max(0.005), &fl, t, key, lift);
+        p0.pos = perch.pos.mix(p0.pos, smoothstep(0.08, 0.65, m_open));
+        let hd_ang = lerp_angle(angle_of(perch.head), angle_of(p0.head), smoothstep(0.14, 0.94, m_open));
+        p0.set_top_frame(dir_from_angle(hd_ang));
+
+        let launch_fore = mix(-0.24, fl.fore_elev, smoothstep(0.35, 1.0, m_open));
+        let launch_hind = mix(-0.20, fl.hind_elev, smoothstep(0.35, 1.0, m_open));
+        p0.fore_elev = mix(launch_fore, PI * 0.5, fold);
+        p0.hind_elev = mix(launch_hind, PI * 0.5, fold_h);
+        p0.fore_omega = fl.fore_omega * (1.0 - fold);
+        p0.fore_alpha = fl.fore_alpha * (1.0 - fold);
+        let roll_closed_w = 1.0 - smoothstep(0.12, 0.92, m_open);
+        p0.roll = mix(fl_roll * lift, roll_sign * (PI * 0.5), roll_closed_w);
+        p0.pitch = fl.pitch * (1.0 - fold);
+        p0.fold = fold;
+        p0.sweep = perch.sweep * (1.0 - smoothstep(0.0, 0.72, m_open));
+        p0.anchor = perch.anchor;
+        p0.legs = 1.0 - smoothstep(0.10, 0.52, m_open);
+        p0.set_flight_shadow();
+        p0.shadow = mix(perch.shadow, p0.shadow, lift);
+        p0.shadow_off = perch.shadow_off.mix(p0.shadow_off, lift);
+        return ([p0, p1], 1);
+    }
+
+    let s = u * u;
+    let lift = smoothstep(0.0, 0.22, u);
     p0.z = mix(z_land, z_out, s);
     p0.scale = mix(s_land, s_exit, s);
     let roll = apply_flight_frame(&mut p0, &path_out, s, s.max(0.005), &fl, t, key, lift);
     let (b_fore, b_hind) = bask(t, key);
-    if side_perch {
-        p0.fore_elev = fl.fore_elev;
-        p0.hind_elev = fl.hind_elev;
-        p0.fore_omega = fl.fore_omega;
-        p0.fore_alpha = fl.fore_alpha;
-        p0.roll = roll * lift;
-        p0.pitch = fl.pitch;
-    } else {
-        p0.fore_elev = mix(b_fore, fl.fore_elev, lift);
-        p0.hind_elev = mix(b_hind, fl.hind_elev, lift);
-        p0.fore_omega = fl.fore_omega * lift;
-        p0.fore_alpha = fl.fore_alpha * lift;
-        p0.roll = roll * lift;
-        p0.pitch = mix(0.22, fl.pitch, lift);
-    }
+    let (start_fore, start_hind) = if style == 2 { (1.08, 1.02) } else { (b_fore, b_hind) };
+    p0.fore_elev = mix(start_fore, fl.fore_elev, lift);
+    p0.hind_elev = mix(start_hind, fl.hind_elev, lift);
+    p0.fore_omega = fl.fore_omega * lift;
+    p0.fore_alpha = fl.fore_alpha * lift;
+    p0.roll = roll * lift;
+    p0.pitch = mix(0.22, fl.pitch, lift);
     p0.set_flight_shadow();
     p0.shadow = mix(perch.shadow, p0.shadow, lift);
     p0.shadow_off = perch.shadow_off.mix(p0.shadow_off, lift);
-    if side_perch && u < xf_out {
-        let w = 1.0 - smoothstep(0.0, xf_out, u);
-        p0.alpha = 1.0 - w;
-        p1 = perch;
-        p1.alpha = w;
-        return ([p0, p1], 2);
-    }
     ([p0, p1], 1)
 }
 
@@ -2004,7 +2202,7 @@ fn pack_pose(p: &Pose, origin: V2) -> SdfPrimitiveInstance {
     let pos = p.pos.add(origin);
     let anchor = p.anchor.add(origin);
     let mat_id = ShaderMaterialId::GlobalMonarchButterflies as u32 as f32;
-    let (start_w, end_y, border_x, params) = if p.side {
+    let (start_w, end_x, end_y, border_x, params) = if p.side {
         let side_params = if p.chrys > 0.005 {
             [
                 p.chrys_stage.clamp(0.0, 2.0),
@@ -2015,13 +2213,16 @@ fn pack_pose(p: &Pose, origin: V2) -> SdfPrimitiveInstance {
         } else {
             [0.0, 1.0, 1.0, mat_id]
         };
-        (1.0, p.sweep, p.light, side_params)
+        (1.0, 2.0, p.sweep, p.light, side_params)
     } else {
+        let sweep_q = (p.sweep.clamp(0.0, 2.0) * 2048.0).round();
+        let packed_pitch_sweep = sweep_q * 4.0 + (p.pitch.clamp(-0.8, 1.8) + 1.0);
         (
             p.fore_elev,
+            p.fold.clamp(0.0, 1.0),
             p.hind_elev,
             p.fore_omega,
-            [2.0 + p.fore_alpha, 2.0 + p.roll, p.pitch, mat_id],
+            [2.0 + p.fore_alpha, 2.0 + p.roll, packed_pitch_sweep, mat_id],
         )
     };
     SdfPrimitiveInstance {
@@ -2030,11 +2231,11 @@ fn pack_pose(p: &Pose, origin: V2) -> SdfPrimitiveInstance {
         corner_radii: [pos.0, pos.1, p.head.0, p.head.1],
         clip_rect: [0.0; 4],
         fill_color_start: [p.dorsal.0, p.dorsal.1, p.scale, start_w],
-        fill_color_end: [if p.side { 1.0 } else { 0.0 }, end_y, p.z, p.alpha],
+        fill_color_end: [end_x, end_y, p.z, p.alpha],
         border_color: [
             border_x,
             p.chrys.clamp(0.0, 1.0),
-            if p.legs { 1.0 } else { 0.0 },
+            p.legs.clamp(0.0, 1.0),
             p.seed as f32,
         ],
         shadow_color: [anchor.0, anchor.1, p.shadow, p.shadow_off.len()],
@@ -2450,5 +2651,164 @@ mod tests {
         }
         assert!(found_fly_hang, "must observe fly-in hanging cycles without cocoon");
         assert!(found_eclosion, "must observe cocoon appearance + butterfly slide-out + hang + fly-off cycles");
+    }
+
+    #[test]
+    fn wing_fold_landing_and_takeoff_animate_continuously_without_crossfade_or_snap() {
+        let vp = V2(400.0, 860.0);
+        let base_px = 0.072 * 400.0;
+        let icon = Some([160.0, 260.0, 72.0, 72.0]);
+        let per = period(0);
+        let phase0 = hash01(0, 11);
+
+        let mut checked_top_left = false;
+        let mut checked_top_right = false;
+        let mut checked_hang_left = false;
+        let mut checked_hang_right = false;
+
+        let mean_frame_diff = |p_a: &Pose, p_b: &Pose| -> f32 {
+            let r = (p_a.scale * 1.15) as i32;
+            let cx = p_a.pos.0.round() as i32;
+            let cy = p_a.pos.1.round() as i32;
+            let mut sum = 0.0_f32;
+            let mut cnt = 0usize;
+            for dy in (-r..=r).step_by(2) {
+                for dx in (-r..=r).step_by(2) {
+                    let px = V2((cx + dx) as f32, (cy + dy) as f32);
+                    let ca = render_pose(px, p_a, 0.5, 1.0);
+                    let cb = render_pose(px, p_b, 0.5, 1.0);
+                    sum += ((ca.0 - cb.0).abs() + (ca.1 - cb.1).abs() + (ca.2 - cb.2).abs() + (ca.3 - cb.3).abs()) * 0.25;
+                    cnt += 1;
+                }
+            }
+            sum / (cnt.max(1) as f32)
+        };
+
+        for cyc in 1..400u32 {
+            if (cyc as f32) < phase0 {
+                continue;
+            }
+            let key = cycle_key(0, cyc);
+            if !cycle_perches(key) {
+                continue;
+            }
+            let sh = hash01(key, 14);
+            let is_top = (0.24..0.48).contains(&sh);
+            let is_hang = (0.48..0.76).contains(&sh);
+            if !is_top && !is_hang {
+                continue;
+            }
+            let m_neg = hash01(key, 6) < 0.5;
+            if is_top && m_neg && checked_top_left {
+                continue;
+            }
+            if is_top && !m_neg && checked_top_right {
+                continue;
+            }
+            if is_hang && m_neg && checked_hang_left {
+                continue;
+            }
+            if is_hang && !m_neg && checked_hang_right {
+                continue;
+            }
+
+            let z_cyc = hash01(key, 4).powf(0.85);
+            let z_out = hash01(key, 19).powf(0.85);
+            let t_in = mix(0.30, 0.21, z_cyc);
+            let t_out = mix(0.25, 0.17, z_out);
+            let t_perch = mix(0.26, 0.46, hash01(key, 13)).min(0.96 - t_in - t_out);
+            let t_cyc_start = ((cyc as f32) - phase0) * per;
+
+            // 1. Landing transition: verify single-pose (no cross-fade!), intermediate wing-folding, and smooth position
+            let t_land = t_cyc_start + t_in * per;
+            let dt = 1.0 / 120.0;
+            let mut saw_mid_fold_in = false;
+            let mut prev_pos: Option<V2> = None;
+            for step in -140..=24 {
+                let t = t_land + (step as f32) * dt;
+                let (poses, np) = slot_poses(0, 0, t, vp, base_px, 0.5, icon);
+                assert_eq!(np, 1, "Landing must use a single continuous 3D butterfly pose, never a 2-pose cross-fade");
+                assert!(
+                    (poses[0].alpha - 1.0).abs() < 1e-4,
+                    "Landing butterfly must stay at full opacity 1.0 (got {})",
+                    poses[0].alpha
+                );
+                if !poses[0].side && (0.20..0.80).contains(&poses[0].fold) {
+                    saw_mid_fold_in = true;
+                }
+                if let Some(pp) = prev_pos {
+                    let step_dist = poses[0].pos.sub(pp).len();
+                    assert!(
+                        step_dist < 3.5,
+                        "Landing position must move continuously without jumping (step_dist={step_dist} at step={step})"
+                    );
+                }
+                prev_pos = Some(poses[0].pos);
+            }
+            assert!(saw_mid_fold_in, "Landing must pass through intermediate 3D wing-fold states");
+
+            // Verify pixel continuity right across the `f = t_in` boundary (`!side, fold~1` -> `side == true`)
+            let (p_before_land, _) = slot_poses(0, 0, t_land - 0.001, vp, base_px, 0.5, icon);
+            let (p_after_land, _) = slot_poses(0, 0, t_land + 0.001, vp, base_px, 0.5, icon);
+            assert!(!p_before_land[0].side && p_after_land[0].side);
+            let diff_land = mean_frame_diff(&p_before_land[0], &p_after_land[0]);
+            assert!(
+                diff_land < 0.012,
+                "Rendered butterfly must match seamlessly across touchdown boundary (diff={diff_land}, is_top={is_top}, m_neg={m_neg})"
+            );
+
+            // 2. Take-off transition: verify single-pose, intermediate wing-unfolding, and pixel continuity across liftoff
+            let t_take = t_cyc_start + (t_in + t_perch) * per;
+            let mut saw_mid_fold_out = false;
+            prev_pos = None;
+            for step in -24..=140 {
+                let t = t_take + (step as f32) * dt;
+                let (poses, np) = slot_poses(0, 0, t, vp, base_px, 0.5, icon);
+                assert_eq!(np, 1, "Take-off must use a single continuous 3D butterfly pose, never a 2-pose cross-fade");
+                assert!(
+                    (poses[0].alpha - 1.0).abs() < 1e-4,
+                    "Take-off butterfly must stay at full opacity 1.0 (got {})",
+                    poses[0].alpha
+                );
+                if !poses[0].side && (0.20..0.80).contains(&poses[0].fold) {
+                    saw_mid_fold_out = true;
+                }
+                if let Some(pp) = prev_pos {
+                    let step_dist = poses[0].pos.sub(pp).len();
+                    assert!(
+                        step_dist < 3.5,
+                        "Take-off position must move continuously without jumping (step_dist={step_dist} at step={step})"
+                    );
+                }
+                prev_pos = Some(poses[0].pos);
+            }
+            assert!(saw_mid_fold_out, "Take-off must pass through intermediate 3D wing-unfold states");
+
+            let (p_before_take, _) = slot_poses(0, 0, t_take - 0.001, vp, base_px, 0.5, icon);
+            let (p_after_take, _) = slot_poses(0, 0, t_take + 0.001, vp, base_px, 0.5, icon);
+            assert!(p_before_take[0].side && !p_after_take[0].side);
+            let diff_take = mean_frame_diff(&p_before_take[0], &p_after_take[0]);
+            assert!(
+                diff_take < 0.012,
+                "Rendered butterfly must match seamlessly across take-off boundary (diff={diff_take}, is_top={is_top}, m_neg={m_neg})"
+            );
+
+            if is_top && m_neg {
+                checked_top_left = true;
+            } else if is_top {
+                checked_top_right = true;
+            } else if m_neg {
+                checked_hang_left = true;
+            } else {
+                checked_hang_right = true;
+            }
+            if checked_top_left && checked_top_right && checked_hang_left && checked_hang_right {
+                break;
+            }
+        }
+        assert!(
+            checked_top_left && checked_top_right && checked_hang_left && checked_hang_right,
+            "Must verify all 4 combinations of top/hang x left/right orientation"
+        );
     }
 }

@@ -22,7 +22,8 @@ layout(push_constant) uniform PushConstants {
     vec2 pointer;
     float time_sec;
     uint flags;
-    vec2 _pad;
+    float pixel_scale;
+    float _pad;
 } pc;
 
 layout(location = 0) in vec4 in_pos_uv;

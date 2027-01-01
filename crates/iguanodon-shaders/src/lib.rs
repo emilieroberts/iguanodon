@@ -24,6 +24,7 @@ use iguanodon_core::{Color, Point};
 pub mod fireflies;
 pub mod frost;
 pub mod hearts;
+pub mod herd;
 pub mod monarch;
 pub mod snowflakes;
 pub mod swallows;
@@ -85,6 +86,7 @@ pub enum ShaderMaterialId {
     GlobalSwallows = 25,
     GlobalHearts = 26,
     GlobalFrost = 27,
+    GlobalHerd = 28,
 }
 
 impl ShaderMaterialId {
@@ -132,6 +134,7 @@ impl ShaderMaterialId {
             25 => Self::GlobalSwallows,
             26 => Self::GlobalHearts,
             27 => Self::GlobalFrost,
+            28 => Self::GlobalHerd,
             _ => Self::StandardSdf,
         }
     }
@@ -166,6 +169,7 @@ impl ShaderMaterialId {
             Self::GlobalSwallows => "Global Swallows",
             Self::GlobalHearts => "Global Hearts",
             Self::GlobalFrost => "Global Frost",
+            Self::GlobalHerd => "Global Herd",
         }
     }
 }
@@ -609,7 +613,108 @@ pub fn build_vulkan_compute_spirv(seed_constant: u32) -> Vec<u32> {
 }
 
 const SDF_UBER_VERT_SPV_BYTES: &[u8] = include_bytes!("../shaders/sdf_uber.vert.spv");
-const SDF_UBER_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/sdf_uber.frag.spv");
+const SDF_FAST_UI_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/sdf_fast_ui.frag.spv");
+const FX_CORE_FIRE_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_core_fire.frag.spv");
+const FX_ELECTRIC_JELLYFISH_FRAG_SPV_BYTES: &[u8] =
+    include_bytes!("../shaders/fx_electric_jellyfish.frag.spv");
+const FX_AURORA_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_aurora.frag.spv");
+const FX_RAINDROPS_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_raindrops.frag.spv");
+const FX_FOG_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_fog.frag.spv");
+const FX_RISING_SMOKE_FRAG_SPV_BYTES: &[u8] =
+    include_bytes!("../shaders/fx_rising_smoke.frag.spv");
+const FX_CANDLELIGHT_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_candlelight.frag.spv");
+const FX_MONARCHS_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_monarchs.frag.spv");
+const FX_FIREFLIES_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_fireflies.frag.spv");
+const FX_SNOWFLAKES_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_snowflakes.frag.spv");
+const FX_SWALLOWS_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_swallows.frag.spv");
+const FX_HEARTS_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_hearts.frag.spv");
+const FX_FROST_FRAG_SPV_BYTES: &[u8] = include_bytes!("../shaders/fx_frost.frag.spv");
+const FX_HERD_TRACKS_DUST_FRAG_SPV_BYTES: &[u8] =
+    include_bytes!("../shaders/fx_herd_tracks_dust.frag.spv");
+const FX_HERD_CRITTERS_FRAG_SPV_BYTES: &[u8] =
+    include_bytes!("../shaders/fx_herd_critters.frag.spv");
+
+/// Dedicated per-effect Vulkan fragment pipeline tiers replacing the monolithic uber-shader.
+/// Each tier compiles lazily on demand into its own compact `VkPipeline` sharing the common
+/// vertex shader and descriptor layout, keeping VGPR pressure and I-cache footprint minimal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum FragmentPipelineTier {
+    FastUi = 0,
+    CoreFireAndBorders = 1,
+    BackdropJellyfish = 2,
+    BackdropAurora = 3,
+    GlobalRaindrops = 4,
+    GlobalFog = 5,
+    GlobalRisingSmoke = 6,
+    GlobalCandlelight = 7,
+    GlobalMonarchs = 8,
+    GlobalFireflies = 9,
+    GlobalSnowflakes = 10,
+    GlobalSwallows = 11,
+    GlobalHearts = 12,
+    GlobalFrost = 13,
+    GlobalHerdTracksDust = 14,
+    GlobalHerdCritters = 15,
+}
+
+impl FragmentPipelineTier {
+    pub const COUNT: usize = 16;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::FastUi,
+        Self::CoreFireAndBorders,
+        Self::BackdropJellyfish,
+        Self::BackdropAurora,
+        Self::GlobalRaindrops,
+        Self::GlobalFog,
+        Self::GlobalRisingSmoke,
+        Self::GlobalCandlelight,
+        Self::GlobalMonarchs,
+        Self::GlobalFireflies,
+        Self::GlobalSnowflakes,
+        Self::GlobalSwallows,
+        Self::GlobalHearts,
+        Self::GlobalFrost,
+        Self::GlobalHerdTracksDust,
+        Self::GlobalHerdCritters,
+    ];
+
+    #[inline]
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        if idx < Self::COUNT {
+            Some(Self::ALL[idx])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as usize)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FastUi => "sdf_fast_ui",
+            Self::CoreFireAndBorders => "fx_core_fire",
+            Self::BackdropJellyfish => "fx_electric_jellyfish",
+            Self::BackdropAurora => "fx_aurora",
+            Self::GlobalRaindrops => "fx_raindrops",
+            Self::GlobalFog => "fx_fog",
+            Self::GlobalRisingSmoke => "fx_rising_smoke",
+            Self::GlobalCandlelight => "fx_candlelight",
+            Self::GlobalMonarchs => "fx_monarchs",
+            Self::GlobalFireflies => "fx_fireflies",
+            Self::GlobalSnowflakes => "fx_snowflakes",
+            Self::GlobalSwallows => "fx_swallows",
+            Self::GlobalHearts => "fx_hearts",
+            Self::GlobalFrost => "fx_frost",
+            Self::GlobalHerdTracksDust => "fx_herd_tracks_dust",
+            Self::GlobalHerdCritters => "fx_herd_critters",
+        }
+    }
+}
 
 fn bytes_to_spirv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -618,14 +723,104 @@ fn bytes_to_spirv_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// Raw embedded SPIR-V bytes for the shared vertex shader (`sdf_uber.vert.spv`).
+#[inline]
+pub fn sdf_uber_vertex_spirv_bytes() -> &'static [u8] {
+    SDF_UBER_VERT_SPV_BYTES
+}
+
+/// Raw embedded SPIR-V bytes for a specific dedicated `FragmentPipelineTier`.
+#[inline]
+pub fn fragment_tier_spirv_bytes(tier: FragmentPipelineTier) -> &'static [u8] {
+    match tier {
+        FragmentPipelineTier::FastUi => SDF_FAST_UI_FRAG_SPV_BYTES,
+        FragmentPipelineTier::CoreFireAndBorders => FX_CORE_FIRE_FRAG_SPV_BYTES,
+        FragmentPipelineTier::BackdropJellyfish => FX_ELECTRIC_JELLYFISH_FRAG_SPV_BYTES,
+        FragmentPipelineTier::BackdropAurora => FX_AURORA_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalRaindrops => FX_RAINDROPS_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalFog => FX_FOG_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalRisingSmoke => FX_RISING_SMOKE_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalCandlelight => FX_CANDLELIGHT_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalMonarchs => FX_MONARCHS_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalFireflies => FX_FIREFLIES_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalSnowflakes => FX_SNOWFLAKES_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalSwallows => FX_SWALLOWS_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalHearts => FX_HEARTS_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalFrost => FX_FROST_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalHerdTracksDust => FX_HERD_TRACKS_DUST_FRAG_SPV_BYTES,
+        FragmentPipelineTier::GlobalHerdCritters => FX_HERD_CRITTERS_FRAG_SPV_BYTES,
+    }
+}
+
+/// Real `glslc`-compiled SPIR-V words for the given dedicated `FragmentPipelineTier`.
+pub fn fragment_tier_spirv(tier: FragmentPipelineTier) -> Vec<u32> {
+    bytes_to_spirv_words(fragment_tier_spirv_bytes(tier))
+}
+
+/// Classifies an `SdfPrimitiveInstance` into its dedicated per-effect `FragmentPipelineTier`.
+#[inline]
+pub fn classify_instance_pipeline_tier(inst: &SdfPrimitiveInstance) -> FragmentPipelineTier {
+    let raw_mat = (inst.params[3] + 0.001).floor() as u32;
+    let mat = raw_mat % 100;
+    let border_fx = (raw_mat / 100) % 10;
+    match mat {
+        28 => {
+            let sub_kind = (inst.shadow_color[2] + 0.5).floor() as i32;
+            if sub_kind == 1 || sub_kind == 2 {
+                FragmentPipelineTier::GlobalHerdTracksDust
+            } else {
+                FragmentPipelineTier::GlobalHerdCritters
+            }
+        }
+        27 => FragmentPipelineTier::GlobalFrost,
+        26 => FragmentPipelineTier::GlobalHearts,
+        25 => FragmentPipelineTier::GlobalSwallows,
+        24 => FragmentPipelineTier::GlobalSnowflakes,
+        23 => FragmentPipelineTier::GlobalFireflies,
+        22 => FragmentPipelineTier::GlobalMonarchs,
+        21 => {
+            if border_fx == 0 {
+                FragmentPipelineTier::FastUi
+            } else {
+                FragmentPipelineTier::CoreFireAndBorders
+            }
+        }
+        20 => FragmentPipelineTier::GlobalCandlelight,
+        19 => FragmentPipelineTier::GlobalRisingSmoke,
+        18 => FragmentPipelineTier::GlobalFog,
+        17 => FragmentPipelineTier::GlobalRaindrops,
+        16 => FragmentPipelineTier::BackdropAurora,
+        12 => FragmentPipelineTier::BackdropJellyfish,
+        0 | 1 | 4 | 9 | 10 | 11 | 13 | 14 | 15 => {
+            if matches!(border_fx, 0 | 2 | 3 | 4 | 5 | 6) {
+                let theme_ctrl_fire = border_fx == 0
+                    && inst.params[0] > 0.0
+                    && inst.border_color[0] > 0.80
+                    && inst.border_color[1] < 0.22
+                    && inst.border_color[2] < 0.22;
+                if !theme_ctrl_fire {
+                    return FragmentPipelineTier::FastUi;
+                }
+            }
+            FragmentPipelineTier::CoreFireAndBorders
+        }
+        _ => FragmentPipelineTier::CoreFireAndBorders,
+    }
+}
+
 /// Real `glslc`-compiled SPIR-V Vertex Shader (`sdf_uber.vert`) for the hardware Vulkan Graphics Pipeline.
 pub fn sdf_uber_vertex_spirv() -> Vec<u32> {
     bytes_to_spirv_words(SDF_UBER_VERT_SPV_BYTES)
 }
 
-/// Real `glslc`-compiled SPIR-V Fragment Shader (`sdf_uber.frag`) for the hardware Vulkan Graphics Pipeline.
+/// Real `glslc`-compiled Core Fire/Card SPIR-V Fragment Shader (`fx_core_fire.frag`).
 pub fn sdf_uber_fragment_spirv() -> Vec<u32> {
-    bytes_to_spirv_words(SDF_UBER_FRAG_SPV_BYTES)
+    fragment_tier_spirv(FragmentPipelineTier::CoreFireAndBorders)
+}
+
+/// Real `glslc`-compiled Fast-UI SPIR-V Fragment Shader (`sdf_fast_ui.frag`) for non-corona UI quads.
+pub fn sdf_fast_ui_fragment_spirv() -> Vec<u32> {
+    fragment_tier_spirv(FragmentPipelineTier::FastUi)
 }
 
 pub fn sdf_uber_shader_spirv() -> Vec<u32> {
@@ -2537,6 +2732,7 @@ pub fn evaluate_sdf_instance_foreground(
         || material_id == ShaderMaterialId::GlobalSwallows as u32
         || material_id == ShaderMaterialId::GlobalHearts as u32
         || material_id == ShaderMaterialId::GlobalFrost as u32
+        || material_id == ShaderMaterialId::GlobalHerd as u32
     {
         0.0
     } else {
@@ -4386,6 +4582,10 @@ pub fn evaluate_sdf_instance_foreground(
             let c = frost::evaluate_frost_instance_pixel(px, py, inst);
             fill = Color::rgba(c[0], c[1], c[2], c[3]);
         }
+        x if x == ShaderMaterialId::GlobalHerd as u32 => {
+            let c = herd::evaluate_herd_instance_pixel(px, py, inst);
+            fill = Color::rgba(c[0], c[1], c[2], c[3]);
+        }
         _ => {}
     }
 
@@ -4699,25 +4899,10 @@ pub fn webgl2_uber_fragment_glsl() -> String {
         .replace("pc.pointer", "u_pointer")
         .replace("pc.time_sec", "u_time_sec")
         .replace("pc.flags", "u_flags")
+        .replace("pc.pixel_scale", "u_pixel_scale")
         .replace(
             "vec3 tex_rgb = texture(u_showcase_tex, clamp(uv, 0.0, 1.0)).rgb;\n        fill = vec4(tex_rgb, fill.a);",
             "vec4 tex_c = texture(u_showcase_tex, clamp(uv, 0.0, 1.0));\n        fill = vec4(tex_c.rgb, tex_c.a * fill.a);",
-        )
-        .replace(
-            "if (dist > 0.5) {",
-            "if (dist * u_pixel_scale > 0.5) {",
-        )
-        .replace(
-            "if (border_w > 0.0 && dist >= -border_w) {",
-            "if (border_w > 0.0 && (dist + border_w) * u_pixel_scale > -0.5) {\n        float iguanodon_inner_aa = clamp((dist + border_w) * u_pixel_scale + 0.5, 0.0, 1.0);",
-        )
-        .replace(
-            "float next_a = max(fill.a, bc.a);\n        fill = mix(fill, bc, bc.a);\n        fill.a = next_a;",
-            "float eff_ba = bc.a * iguanodon_inner_aa;\n        float next_a = max(fill.a, eff_ba);\n        fill = mix(fill, bc, eff_ba);\n        fill.a = next_a;",
-        )
-        .replace(
-            "float edge_aa = clamp(0.5 - dist, 0.0, 1.0);",
-            "float edge_aa = clamp(0.5 - dist * u_pixel_scale, 0.0, 1.0);",
         );
 
     format!(
@@ -4779,6 +4964,23 @@ mod tests {
 
     #[test]
     fn test_built_in_spirv_shaders_valid() {
+        assert_eq!(validate_spirv_binary(&sdf_uber_vertex_spirv()), Ok(()));
+        for tier in FragmentPipelineTier::ALL {
+            let spv = fragment_tier_spirv(tier);
+            assert_eq!(
+                validate_spirv_binary(&spv),
+                Ok(()),
+                "SPIR-V validation failed for tier {:?} ({})",
+                tier,
+                tier.name()
+            );
+            assert!(
+                spv.len() * 4 < 320 * 1024,
+                "Dedicated tier {:?} SPIR-V must stay compact (<320 KB), got {} bytes",
+                tier,
+                spv.len() * 4
+            );
+        }
         for spirv in [
             sdf_uber_shader_spirv(),
             dual_kawase_blur_spirv(),
@@ -4794,6 +4996,85 @@ mod tests {
         ] {
             assert_eq!(validate_spirv_binary(&spirv), Ok(()));
         }
+
+        // Verify per-effect routing across UI, Backdrops, Atmospheric, Particle, and Herd sub-kinds
+        let make_inst = |mat: u32, border_fx: u32, sub_kind: f32| SdfPrimitiveInstance {
+            shadow_color: [0.0, 0.0, sub_kind, 28.0],
+            params: [1.0, 0.0, 2.0, (mat + border_fx * 100) as f32],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(0, 0, 0.0)),
+            FragmentPipelineTier::FastUi
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(15, 6, 0.0)),
+            FragmentPipelineTier::FastUi
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(15, 1, 0.0)),
+            FragmentPipelineTier::CoreFireAndBorders
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(12, 0, 0.0)),
+            FragmentPipelineTier::BackdropJellyfish
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(16, 0, 0.0)),
+            FragmentPipelineTier::BackdropAurora
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(17, 0, 0.0)),
+            FragmentPipelineTier::GlobalRaindrops
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(18, 0, 0.0)),
+            FragmentPipelineTier::GlobalFog
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(19, 0, 0.0)),
+            FragmentPipelineTier::GlobalRisingSmoke
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(20, 0, 0.0)),
+            FragmentPipelineTier::GlobalCandlelight
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(22, 0, 0.0)),
+            FragmentPipelineTier::GlobalMonarchs
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(23, 0, 0.0)),
+            FragmentPipelineTier::GlobalFireflies
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(24, 0, 0.0)),
+            FragmentPipelineTier::GlobalSnowflakes
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(25, 0, 0.0)),
+            FragmentPipelineTier::GlobalSwallows
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(26, 0, 0.0)),
+            FragmentPipelineTier::GlobalHearts
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(27, 0, 0.0)),
+            FragmentPipelineTier::GlobalFrost
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(28, 0, 1.0)),
+            FragmentPipelineTier::GlobalHerdTracksDust
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(28, 0, 2.0)),
+            FragmentPipelineTier::GlobalHerdTracksDust
+        );
+        assert_eq!(
+            classify_instance_pipeline_tier(&make_inst(28, 0, 0.0)),
+            FragmentPipelineTier::GlobalHerdCritters
+        );
     }
 
     #[test]

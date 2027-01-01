@@ -43,11 +43,36 @@ if [[ -z "${GLSLC_BIN}" && -n "${NDK_DIR}" && -x "${NDK_DIR}/shader-tools/linux-
     GLSLC_BIN="${NDK_DIR}/shader-tools/linux-x86_64/glslc"
 fi
 if [[ -n "${GLSLC_BIN}" ]]; then
-    echo "[*] Compiling GLSL 450 Vulkan shaders with ${GLSLC_BIN}..."
-    "${GLSLC_BIN}" "${ROOT_DIR}/crates/iguanodon-shaders/shaders/sdf_uber.vert" \
-        -o "${ROOT_DIR}/crates/iguanodon-shaders/shaders/sdf_uber.vert.spv"
-    "${GLSLC_BIN}" "${ROOT_DIR}/crates/iguanodon-shaders/shaders/sdf_uber.frag" \
-        -o "${ROOT_DIR}/crates/iguanodon-shaders/shaders/sdf_uber.frag.spv"
+    SHADERS_DIR="${ROOT_DIR}/crates/iguanodon-shaders/shaders"
+    echo "[*] Compiling GLSL 450 dedicated per-effect Vulkan shaders with ${GLSLC_BIN}..."
+    "${GLSLC_BIN}" -Os -I "${SHADERS_DIR}" "${SHADERS_DIR}/sdf_uber.vert" \
+        -o "${SHADERS_DIR}/sdf_uber.vert.spv"
+    for frag in \
+        sdf_fast_ui.frag \
+        fx_electric_jellyfish.frag \
+        fx_aurora.frag \
+        fx_fog.frag \
+        fx_rising_smoke.frag \
+        fx_candlelight.frag \
+        fx_monarchs.frag \
+        fx_fireflies.frag \
+        fx_snowflakes.frag \
+        fx_swallows.frag \
+        fx_hearts.frag \
+        fx_frost.frag \
+        fx_herd_tracks_dust.frag; do
+        "${GLSLC_BIN}" -Os -I "${SHADERS_DIR}" "${SHADERS_DIR}/${frag}" \
+            -o "${SHADERS_DIR}/${frag}.spv"
+    done
+    # Multi-callsite subroutine shaders stay un-inlined so SPIR-V remains compact for driver compilation
+    for frag in \
+        fx_core_fire.frag \
+        fx_raindrops.frag \
+        fx_herd_critters.frag \
+        sdf_uber.frag; do
+        "${GLSLC_BIN}" -I "${SHADERS_DIR}" "${SHADERS_DIR}/${frag}" \
+            -o "${SHADERS_DIR}/${frag}.spv"
+    done
 fi
 
 # 2. Build Linux x86_64 release libraries (.so and .a) & WebAssembly (wasm32-unknown-unknown)
